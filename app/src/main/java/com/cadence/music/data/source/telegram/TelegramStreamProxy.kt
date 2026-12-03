@@ -2,12 +2,20 @@ package com.cadence.music.data.source.telegram
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import org.drinkless.tdlib.TdApi
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -16,17 +24,27 @@ import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
-class TelegramStreamProxy private constructor(private val manager: TelegramManager) {
+class TelegramStreamProxy internal constructor(
+    private val manager: TelegramManager,
+    private val serverSocketFactory: () -> ServerSocket = {
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    },
+) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            runCatching { Log.e(TAG, "Unhandled proxy coroutine error: ${throwable.message}", throwable) }
+        }
+    )
     private val isRunning = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
 
     // Per-instance bearer token: the port is ephemeral per process start, so
     // rotation per start is automatic. Required on every /stream and /thumb
@@ -41,132 +59,237 @@ class TelegramStreamProxy private constructor(private val manager: TelegramManag
         if (isRunning.getAndSet(true)) return
 
         try {
-            val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            val ss = serverSocketFactory()
             serverSocket = ss
             scope.launch {
-                while (isRunning.get() && !ss.isClosed) {
-                    try {
-                        val client = ss.accept()
-                        scope.launch { handleClient(client) }
-                    } catch (e: Exception) {
-                        if (!isRunning.get()) break
+                try {
+                    while (isRunning.get() && !ss.isClosed) {
+                        try {
+                            val client = ss.accept()
+                            scope.launch { handleClient(client) }
+                        } catch (_: Exception) {
+                            if (!isRunning.get() || ss.isClosed) break
+                        }
                     }
+                } finally {
+                    if (serverSocket === ss) isRunning.set(false)
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start local Telegram stream proxy: ${e.message}", e)
+            runCatching { Log.e(TAG, "Failed to start local Telegram stream proxy: ${e.message}", e) }
+            runCatching { serverSocket?.close() }
+            serverSocket = null
             isRunning.set(false)
         }
     }
 
-    fun streamUrl(remoteFileId: String): String {
+    internal fun stop() {
+        isRunning.set(false)
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        scope.coroutineContext[Job]?.cancelChildren()
+    }
+
+    private fun buildUrl(endpoint: String, remoteFileId: String): String? {
         start()
-        return "http://127.0.0.1:$port/stream?remoteId=" + URLEncoder.encode(remoteFileId, "UTF-8") +
+        val activePort = port
+        if (!isRunning.get() || activePort <= 0) return null
+        return "http://127.0.0.1:$activePort/$endpoint?remoteId=" +
+            URLEncoder.encode(remoteFileId, "UTF-8") +
             "&auth=" + authToken
     }
 
-    fun thumbUrl(remoteFileId: String): String {
-        start()
-        return "http://127.0.0.1:$port/thumb?remoteId=" + URLEncoder.encode(remoteFileId, "UTF-8") +
-            "&auth=" + authToken
+    fun streamUrl(remoteFileId: String): String? = buildUrl("stream", remoteFileId)
+
+    fun thumbUrl(remoteFileId: String): String? = buildUrl("thumb", remoteFileId)
+
+    private sealed interface RequestHead {
+        data object Empty : RequestHead
+        data object TooLarge : RequestHead
+        data object Malformed : RequestHead
+        data class Ok(val requestLine: String, val headers: List<String>) : RequestHead
     }
 
-    private fun handleClient(socket: Socket) {
-        socket.use { s ->
-            s.soTimeout = 30_000
-            val input = s.getInputStream()
-            val output = s.getOutputStream()
+    private fun readRequestHead(input: InputStream): RequestHead {
+        val lineBuf = ByteArrayOutputStream(256)
+        var totalBytes = 0
 
-            val lines = mutableListOf<String>()
-            val reader = input.bufferedReader(Charsets.ISO_8859_1)
-            var line: String? = reader.readLine()
-            val requestLine = line ?: return
-            while (!line.isNullOrEmpty()) {
-                lines.add(line)
-                line = reader.readLine()
+        // Returns null on EOF with 0 bytes read, or throws HeaderLimitException on byte limit.
+        fun nextLine(): String? {
+            lineBuf.reset()
+            while (true) {
+                val b = input.read()
+                if (b == -1) {
+                    return if (lineBuf.size() == 0) null else lineBuf.toString(Charsets.ISO_8859_1.name())
+                }
+                totalBytes++
+                if (totalBytes > MAX_HEADER_BYTES) throw HeaderLimitException()
+                if (b == '\n'.code) {
+                    val bytes = lineBuf.toByteArray()
+                    val len = if (bytes.isNotEmpty() && bytes[bytes.size - 1] == '\r'.code.toByte()) {
+                        bytes.size - 1
+                    } else {
+                        bytes.size
+                    }
+                    return String(bytes, 0, len, Charsets.ISO_8859_1)
+                }
+                lineBuf.write(b)
             }
+        }
 
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0]
-            val path = parts[1]
-
-            if (path.startsWith("/stream")) {
-                // Missing/wrong token → 404, same as unknown path (no oracle).
-                if (!authOk(path)) { sendNotFound(output); return }
-                handleStreamRequest(method, path, lines, output)
-            } else if (path.startsWith("/thumb")) {
-                if (!authOk(path)) { sendNotFound(output); return }
-                handleThumbRequest(path, output)
-            } else {
-                sendNotFound(output)
+        return try {
+            val requestLine = nextLine() ?: return RequestHead.Empty
+            if (requestLine.isBlank()) return RequestHead.Malformed
+            val headers = mutableListOf<String>()
+            while (true) {
+                val line = nextLine() ?: break
+                if (line.isEmpty()) break
+                if (headers.size >= MAX_HEADER_LINES) return RequestHead.TooLarge
+                headers.add(line)
             }
+            RequestHead.Ok(requestLine, headers)
+        } catch (_: HeaderLimitException) {
+            RequestHead.TooLarge
         }
     }
 
-    private fun handleStreamRequest(
+    private class HeaderLimitException : Exception()
+
+    private suspend fun handleClient(socket: Socket) {
+        val reg = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            runCatching { socket.close() }
+        }
+        try {
+            socket.use { s ->
+                s.soTimeout = 30_000
+                val input = BufferedInputStream(s.getInputStream(), 2048)
+                val output = s.getOutputStream()
+
+                when (val head = readRequestHead(input)) {
+                    RequestHead.Empty -> return
+                    RequestHead.TooLarge, RequestHead.Malformed -> {
+                        sendStatus(output, "400 Bad Request")
+                        return
+                    }
+                    is RequestHead.Ok -> {
+                        val parts = head.requestLine.split(' ')
+                        if (parts.size < 2) {
+                            sendStatus(output, "400 Bad Request")
+                            return
+                        }
+                        val method = parts[0]
+                        val path = parts[1]
+                        val route = path.substringBefore('?')
+
+                        if (!method.equals("GET", ignoreCase = true) && !method.equals("HEAD", ignoreCase = true)) {
+                            sendStatus(output, "405 Method Not Allowed")
+                            return
+                        }
+
+                        when (route) {
+                            "/stream" -> {
+                                // Missing/wrong token → 404, same as unknown path (no oracle).
+                                if (!authOk(path)) { sendStatus(output, "404 Not Found"); return }
+                                handleStreamRequest(s, input, method, path, head.headers, output)
+                            }
+                            "/thumb" -> {
+                                if (!authOk(path)) { sendStatus(output, "404 Not Found"); return }
+                                handleThumbRequest(path, output)
+                            }
+                            else -> sendStatus(output, "404 Not Found")
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Socket timeouts, malformed URLs, or closed client pipes must not crash the process.
+        } finally {
+            reg?.dispose()
+        }
+    }
+
+    private fun resolveKnownTotalSize(file: TdApi.File): Long? {
+        if (file.size > 0L) return file.size
+        if (file.expectedSize > 0L) return file.expectedSize
+        val path = file.local?.path.orEmpty()
+        if (file.local?.isDownloadingCompleted == true && path.isNotEmpty()) {
+            val f = File(path)
+            if (f.exists()) return f.length()
+        }
+        return null
+    }
+
+    private suspend fun handleStreamRequest(
+        socket: Socket,
+        input: InputStream,
         method: String,
         path: String,
         headers: List<String>,
         output: OutputStream,
     ) {
-        val remoteId = parseQueryParam(path, "remoteId") ?: return
+        val remoteId = parseQueryParam(path, "remoteId")
+        if (remoteId.isNullOrEmpty()) {
+            sendStatus(output, "400 Bad Request")
+            return
+        }
         try {
-            val file = runBlocking { manager.getRemoteFile(remoteId) }
+            var file = manager.getRemoteFile(remoteId)
             val fileId = file.id
 
-            var totalSize = if (file.size > 0) file.size else file.expectedSize
-            if (totalSize <= 0) {
+            var totalSize = resolveKnownTotalSize(file)
+            if (totalSize == null) {
                 // Wait briefly for TDLib to fetch metadata
-                val updated = runBlocking {
-                    manager.downloadFile(fileId, priority = 32, offset = 0, limit = 1, synchronous = true)
-                }
-                totalSize = if (updated.size > 0) updated.size else updated.expectedSize
+                file = manager.downloadFile(fileId, priority = 32, offset = 0, limit = 1, synchronous = true)
+                totalSize = resolveKnownTotalSize(file)
             }
-            if (totalSize <= 0) totalSize = 10L * 1024 * 1024 // Fallback 10MB estimate
 
-            var rangeStart = 0L
-            var rangeEnd = totalSize - 1
-            var isRange = false
+            val rangeStart: Long
+            val rangeEnd: Long? // null when totalSize is genuinely unknown (stream until TDLib EOF)
+            val isRange: Boolean
 
-            for (h in headers) {
-                if (h.startsWith("Range:", ignoreCase = true)) {
-                    val rangeVal = h.substringAfter(":").trim()
-                    if (rangeVal.startsWith("bytes=")) {
-                        val spec = rangeVal.removePrefix("bytes=").split("-")
-                        val start = spec.getOrNull(0)?.toLongOrNull()
-                        val end = spec.getOrNull(1)?.toLongOrNull()
-                        if (start != null) {
-                            rangeStart = start
-                            isRange = true
-                        }
-                        if (end != null) {
-                            rangeEnd = end
-                            isRange = true
-                        }
+            if (totalSize != null) {
+                when (val parsedRange = parseByteRange(headers, totalSize)) {
+                    ByteRangeResult.None -> {
+                        rangeStart = 0L
+                        rangeEnd = totalSize - 1
+                        isRange = false
+                    }
+                    ByteRangeResult.Unsatisfiable -> {
+                        sendStatus(output, "416 Range Not Satisfiable", "Content-Range: bytes */$totalSize\r\n")
+                        return
+                    }
+                    is ByteRangeResult.Satisfiable -> {
+                        rangeStart = parsedRange.start
+                        rangeEnd = parsedRange.end
+                        isRange = true
                     }
                 }
+            } else {
+                val hasSuffix = headers.firstOrNull { it.startsWith("Range:", ignoreCase = true) }
+                    ?.substringAfter(":")?.trim()
+                    ?.let { it.startsWith("bytes=", ignoreCase = true) && it.substringAfter("=").trim().startsWith("-") } == true
+                if (hasSuffix) {
+                    sendStatus(output, "416 Range Not Satisfiable", "Content-Range: bytes */*\r\n")
+                    return
+                }
+                rangeStart = 0L
+                rangeEnd = null
+                isRange = false
             }
-
-            if (rangeStart > rangeEnd || rangeStart >= totalSize) {
-                sendRangeNotSatisfiable(output, totalSize)
-                return
-            }
-
-            val contentLength = rangeEnd - rangeStart + 1
 
             // Request TDLib to start downloading from rangeStart
-            runBlocking {
-                manager.downloadFile(fileId, priority = 32, offset = rangeStart, limit = 0, synchronous = false)
-            }
+            manager.downloadFile(fileId, priority = 32, offset = rangeStart, limit = 0, synchronous = false)
 
+            val contentLength = if (rangeEnd != null) rangeEnd - rangeStart + 1 else null
             val statusLine = if (isRange) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n"
             val responseHeaders = buildString {
                 append(statusLine)
                 append("Content-Type: audio/mpeg\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                append("Content-Length: $contentLength\r\n")
-                if (isRange) {
+                if (totalSize != null) append("Accept-Ranges: bytes\r\n")
+                if (contentLength != null) append("Content-Length: $contentLength\r\n")
+                if (isRange && rangeEnd != null && totalSize != null) {
                     append("Content-Range: bytes $rangeStart-$rangeEnd/$totalSize\r\n")
                 }
                 append("Connection: close\r\n\r\n")
@@ -179,106 +302,132 @@ class TelegramStreamProxy private constructor(private val manager: TelegramManag
             // Stream audio bytes progressively as TDLib downloads them
             var position = rangeStart
             val buffer = ByteArray(64 * 1024)
-            val deadline = System.currentTimeMillis() + 120_000
+            var deadline = System.currentTimeMillis() + STALL_TIMEOUT_MS
+            val ctx = currentCoroutineContext()
 
-            while (position <= rangeEnd) {
-                val currentFile = runBlocking { manager.getFile(fileId) }
-                val downloadedPrefix = runBlocking { manager.getDownloadedPrefix(fileId, position) }
-                val localPath = currentFile.local.path
+            while (ctx.isActive && isRunning.get() && !socket.isClosed && (rangeEnd == null || position <= rangeEnd)) {
+                val currentFile = manager.getFile(fileId)
+                val localPath = currentFile.local?.path.orEmpty()
+                val downloadedPrefix = manager.getDownloadedPrefix(fileId, position)
 
                 if (downloadedPrefix > 0 && localPath.isNotEmpty()) {
-                    val available = downloadedPrefix
-                    val toRead = minOf(buffer.size.toLong(), rangeEnd - position + 1, available).toInt()
-                    if (toRead > 0) {
-                        RandomAccessFile(localPath, "r").use { raf ->
-                            raf.seek(position)
-                            val read = raf.read(buffer, 0, toRead)
-                            if (read > 0) {
-                                output.write(buffer, 0, read)
-                                output.flush()
-                                position += read
-                            }
-                        }
+                    val maxAllowed = if (rangeEnd != null) minOf(downloadedPrefix, rangeEnd - position + 1) else downloadedPrefix
+                    val written = streamAvailableChunk(localPath, position, maxAllowed, buffer, output, socket)
+                    if (written > 0) {
+                        position += written
+                        deadline = System.currentTimeMillis() + STALL_TIMEOUT_MS
                         continue
                     }
                 }
 
-                if (currentFile.local.isDownloadingCompleted && localPath.isNotEmpty()) {
-                    val remaining = rangeEnd - position + 1
-                    val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                    if (toRead > 0) {
-                        RandomAccessFile(localPath, "r").use { raf ->
-                            raf.seek(position)
-                            val read = raf.read(buffer, 0, toRead)
-                            if (read > 0) {
-                                output.write(buffer, 0, read)
-                                output.flush()
-                                position += read
-                            } else {
-                                break
-                            }
-                        }
+                if (currentFile.local?.isDownloadingCompleted == true && localPath.isNotEmpty()) {
+                    val remaining = if (rangeEnd != null) rangeEnd - position + 1 else Long.MAX_VALUE
+                    val written = streamAvailableChunk(localPath, position, remaining, buffer, output, socket)
+                    if (written > 0) {
+                        position += written
+                        deadline = System.currentTimeMillis() + STALL_TIMEOUT_MS
                         continue
-                    } else {
-                        break
                     }
+                    break
                 }
 
                 if (System.currentTimeMillis() > deadline) {
-                    Log.w(TAG, "Streaming timed out waiting for TDLib chunk at offset $position")
+                    runCatching { Log.w(TAG, "Streaming timed out waiting for TDLib chunk at offset $position") }
                     break
                 }
-                Thread.sleep(60)
+                if (!waitForPollOrDisconnect(socket, input, POLL_INTERVAL_MS)) {
+                    break
+                }
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             // Socket closed by ExoPlayer or client skipped — expected
         }
     }
 
-    private fun handleThumbRequest(path: String, output: OutputStream) {
+    private suspend fun streamAvailableChunk(
+        localPath: String,
+        startPos: Long,
+        maxBytes: Long,
+        buffer: ByteArray,
+        output: OutputStream,
+        socket: Socket,
+    ): Long {
+        if (maxBytes <= 0L) return 0L
+        var written = 0L
+        val ctx = currentCoroutineContext()
+        RandomAccessFile(localPath, "r").use { raf ->
+            raf.seek(startPos)
+            while (written < maxBytes && ctx.isActive && isRunning.get() && !socket.isClosed) {
+                val toRead = minOf(buffer.size.toLong(), maxBytes - written).toInt()
+                val n = raf.read(buffer, 0, toRead)
+                if (n <= 0) break
+                output.write(buffer, 0, n)
+                output.flush()
+                written += n
+            }
+        }
+        return written
+    }
+
+    private suspend fun waitForPollOrDisconnect(socket: Socket, input: InputStream, intervalMs: Int): Boolean {
+        if (!currentCoroutineContext().isActive || !isRunning.get() || socket.isClosed) return false
+        return try {
+            socket.soTimeout = intervalMs
+            val b = input.read()
+            if (b == -1) {
+                false
+            } else {
+                delay(intervalMs.toLong())
+                true
+            }
+        } catch (_: SocketTimeoutException) {
+            true
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private suspend fun handleThumbRequest(path: String, output: OutputStream) {
         val remoteId = parseQueryParam(path, "remoteId")
         val fileIdStr = parseQueryParam(path, "fileId")
         val localPath: String? = when {
-            remoteId != null -> runBlocking {
-                runCatching { manager.downloadThumbnail(remoteId) }.getOrNull()
-            }
+            remoteId != null -> runCatching { manager.downloadThumbnail(remoteId) }.getOrNull()
             fileIdStr != null -> {
-                val fileId = fileIdStr.toIntOrNull() ?: return sendNotFound(output)
-                runBlocking {
-                    runCatching {
-                        val file = manager.getFile(fileId)
-                        if (file.local.isDownloadingCompleted && File(file.local.path).exists()) {
-                            file.local.path
-                        } else {
-                            val dl = manager.downloadFile(fileId, priority = 32, synchronous = true)
-                            dl.local.path.takeIf { File(it).exists() }
-                        }
-                    }.getOrNull()
-                }
+                val fileId = fileIdStr.toIntOrNull() ?: return sendStatus(output, "404 Not Found")
+                runCatching {
+                    val file = manager.getFile(fileId)
+                    if (file.local?.isDownloadingCompleted == true && File(file.local.path).exists()) {
+                        file.local.path
+                    } else {
+                        val dl = manager.downloadFile(fileId, priority = 32, synchronous = true)
+                        dl.local?.path?.takeIf { File(it).exists() }
+                    }
+                }.getOrNull()
             }
             else -> null
         }
 
-        if (localPath != null && File(localPath).exists()) {
-            val bytes = File(localPath).readBytes()
-            val mime = if (localPath.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
-            val header = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val thumbFile = localPath?.let(::File)?.takeIf { it.exists() }
+        if (thumbFile != null) {
+            val mime = if (thumbFile.name.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
+            val header = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${thumbFile.length()}\r\nConnection: close\r\n\r\n"
             output.write(header.toByteArray(Charsets.ISO_8859_1))
-            output.write(bytes)
+            thumbFile.inputStream().use { it.copyTo(output) }
             output.flush()
         } else {
-            sendNotFound(output)
+            sendStatus(output, "404 Not Found")
         }
     }
 
-    private fun sendRangeNotSatisfiable(output: OutputStream, totalSize: Long) {
-        val resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$totalSize\r\n\r\n"
-        output.write(resp.toByteArray(Charsets.ISO_8859_1))
-        output.flush()
-    }
-
-    private fun sendNotFound(output: OutputStream) {
-        val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    private fun sendStatus(output: OutputStream, status: String, extraHeaders: String = "") {
+        val resp = buildString {
+            append("HTTP/1.1 ").append(status).append("\r\n")
+            append(extraHeaders)
+            append("Content-Length: 0\r\n")
+            append("Connection: close\r\n\r\n")
+        }
         output.write(resp.toByteArray(Charsets.ISO_8859_1))
         output.flush()
     }
@@ -287,11 +436,12 @@ class TelegramStreamProxy private constructor(private val manager: TelegramManag
         authMatches(parseQueryParam(path, "auth"), authToken)
 
     private fun parseQueryParam(url: String, name: String): String? {
-        val query = url.substringAfter("?", "")
+        val query = url.substringAfter("?", "").substringBefore("#")
+        if (query.isEmpty()) return null
         for (pair in query.split("&")) {
-            val parts = pair.split("=")
-            if (parts.size == 2 && parts[0] == name) {
-                return URLDecoder.decode(parts[1], "UTF-8")
+            val eq = pair.indexOf('=')
+            if (eq > 0 && pair.substring(0, eq) == name) {
+                return runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrNull()
             }
         }
         return null
@@ -299,8 +449,55 @@ class TelegramStreamProxy private constructor(private val manager: TelegramManag
 
     companion object {
         private const val TAG = "TelegramStreamProxy"
+        internal const val MAX_HEADER_LINES = 64
+        internal const val MAX_HEADER_BYTES = 8 * 1024
+        private const val POLL_INTERVAL_MS = 60
+        private const val STALL_TIMEOUT_MS = 120_000L
 
         @Volatile private var instance: TelegramStreamProxy? = null
+
+        internal sealed interface ByteRangeResult {
+            data object None : ByteRangeResult
+            data object Unsatisfiable : ByteRangeResult
+            data class Satisfiable(val start: Long, val end: Long) : ByteRangeResult
+        }
+
+        internal fun parseByteRange(headers: List<String>, totalSize: Long): ByteRangeResult {
+            val rangeHeader = headers.firstOrNull { it.startsWith("Range:", ignoreCase = true) }
+                ?.substringAfter(":")
+                ?.trim()
+                ?: return ByteRangeResult.None
+            if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) return ByteRangeResult.None
+            val rawSpec = rangeHeader.substringAfter("=").trim()
+            if (rawSpec.isEmpty() || rawSpec.contains(',')) return ByteRangeResult.None
+            val dash = rawSpec.indexOf('-')
+            if (dash == -1 || rawSpec.indexOf('-', dash + 1) != -1) return ByteRangeResult.None
+
+            val startPart = rawSpec.substring(0, dash).trim()
+            val endPart = rawSpec.substring(dash + 1).trim()
+            if (startPart.isEmpty() && endPart.isEmpty()) return ByteRangeResult.None
+
+            if (startPart.isEmpty()) {
+                if (!endPart.all { it.isDigit() }) return ByteRangeResult.None
+                val suffix = endPart.toLongOrNull() ?: Long.MAX_VALUE
+                if (suffix <= 0L || totalSize <= 0L) return ByteRangeResult.Unsatisfiable
+                val start = if (suffix >= totalSize) 0L else totalSize - suffix
+                return ByteRangeResult.Satisfiable(start, totalSize - 1)
+            }
+
+            if (!startPart.all { it.isDigit() }) return ByteRangeResult.None
+            val start = startPart.toLongOrNull() ?: return ByteRangeResult.Unsatisfiable
+
+            if (endPart.isEmpty()) {
+                if (totalSize <= 0L || start >= totalSize) return ByteRangeResult.Unsatisfiable
+                return ByteRangeResult.Satisfiable(start, totalSize - 1)
+            }
+
+            if (!endPart.all { it.isDigit() }) return ByteRangeResult.None
+            val end = endPart.toLongOrNull() ?: Long.MAX_VALUE
+            if (totalSize <= 0L || start >= totalSize || start > end) return ByteRangeResult.Unsatisfiable
+            return ByteRangeResult.Satisfiable(start, minOf(end, totalSize - 1))
+        }
 
         fun generateAuthToken(): String {
             val bytes = ByteArray(32)
