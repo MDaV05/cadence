@@ -1,6 +1,8 @@
 package com.cadence.music.data.metadata
 
 import com.cadence.music.data.source.sameOrigin
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -69,7 +71,7 @@ object MetadataHttpClient {
                 hops++
             }
             val responseBody = if (code in 200..299) {
-                conn.inputStream.use { it.readNBytes(MAX_BODY_BYTES) }.decodeToString()
+                conn.inputStream.use { readBounded(it, MAX_BODY_BYTES) }.decodeToString()
             } else {
                 null
             }
@@ -79,5 +81,20 @@ object MetadataHttpClient {
         }
     } catch (_: Exception) {
         HttpResponse(code = -1, body = null)
+    }
+
+    /** API 26-safe bounded stream read (InputStream.readNBytes(int) requires API 33). */
+    internal fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
+        if (maxBytes <= 0) return ByteArray(0)
+        val out = ByteArrayOutputStream(minOf(maxBytes, 8192))
+        val buf = ByteArray(8192)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val n = input.read(buf, 0, minOf(buf.size, remaining))
+            if (n == -1) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        return out.toByteArray()
     }
 }

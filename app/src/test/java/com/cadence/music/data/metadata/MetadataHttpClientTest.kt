@@ -252,4 +252,12 @@ class MetadataHttpClientTest {
         assertNull(res.body)
         assertFalse(res.isSuccessful)
     }
+
+    @Test
+    fun `readBounded caps stream without exceeding limit`() {
+        val exact = "hello".toByteArray()
+        assertEquals("hello", MetadataHttpClient.readBounded(exact.inputStream(), 10).decodeToString())
+        assertEquals("hel", MetadataHttpClient.readBounded(exact.inputStream(), 3).decodeToString())
+        assertEquals(0, MetadataHttpClient.readBounded(exact.inputStream(), 0).size)
+    }
 }
