@@ -1,12 +1,14 @@
 package com.cadence.music.data.source.telegram
 
 import android.content.Context
-import android.net.Uri
 import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +23,12 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 sealed interface TelegramAuthState {
     data object Uninitialized : TelegramAuthState
-    data object WaitParameters : TelegramAuthState
     data object WaitPhoneNumber : TelegramAuthState
     data class WaitCode(val phone: String) : TelegramAuthState
     data class WaitPassword(val hint: String?) : TelegramAuthState
@@ -41,7 +43,39 @@ data class TelegramChatItem(
     val isSavedMessages: Boolean = false,
 )
 
-class TelegramManager private constructor(private val appContext: Context) {
+class TelegramManager internal constructor(
+    private val appContext: Context?,
+    private val nativeAvailable: () -> Boolean = {
+        runCatching {
+            System.loadLibrary("tdjni")
+            true
+        }.onFailure {
+            runCatching { Log.w(TAG, "TDLib native library (tdjni) could not be loaded: ${it.message}") }
+        }.getOrDefault(false)
+    },
+    private val clientFactory: (
+        onUpdate: (TdApi.Object) -> Unit,
+        onException: (Throwable) -> Unit,
+    ) -> Any? = { onUpdate, onException ->
+        Client.execute(TdApi.SetLogVerbosityLevel(1))
+        Client.create(
+            { update -> onUpdate(update) },
+            { exception -> onException(exception) },
+            null,
+        )
+    },
+    private val rpcSender: (Any, TdApi.Function<*>, (TdApi.Object) -> Unit) -> Unit = { c, query, cb ->
+        (c as Client).send(query, cb)
+    },
+    private val rpcCloser: (Any) -> Unit = { c ->
+        (c as Client).send(TdApi.Close(), null)
+    },
+    private val tdDirsProvider: () -> Pair<File, File> = {
+        val ctx = requireNotNull(appContext) { "Context required for TDLib directories" }
+        File(ctx.filesDir, "tdlib_db") to File(ctx.cacheDir, "tdlib_files")
+    },
+    private val savedProxyApplier: (suspend () -> Unit)? = null,
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _authState = MutableStateFlow<TelegramAuthState>(TelegramAuthState.Uninitialized)
@@ -49,8 +83,9 @@ class TelegramManager private constructor(private val appContext: Context) {
     private val _connectionState = MutableStateFlow<String>("Connecting...")
     val connectionState: StateFlow<String> = _connectionState.asStateFlow()
 
-    @Volatile private var client: Client? = null
+    @Volatile private var client: Any? = null
     private val started = AtomicBoolean(false)
+    private val clientEpoch = AtomicLong(0L)
     private var pendingPhone: String = ""
     @Volatile private var cachedUserId: Long? = null
     val myUserId: Long? get() = cachedUserId
@@ -58,16 +93,23 @@ class TelegramManager private constructor(private val appContext: Context) {
     // In-memory cache of resolved files and thumbnails
     private val remoteFileMap = ConcurrentHashMap<String, Int>()
 
-    val isLibraryAvailable: Boolean by lazy {
-        runCatching {
-            System.loadLibrary("tdjni")
-            true
-        }.onFailure {
-            Log.w(TAG, "TDLib native library (tdjni) could not be loaded: ${it.message}")
-        }.getOrDefault(false)
-    }
+    val isLibraryAvailable: Boolean by lazy { nativeAvailable() }
 
     fun isReady(): Boolean = _authState.value is TelegramAuthState.Ready
+
+    @Synchronized
+    private fun currentClient(): Any? = client
+
+    @Synchronized
+    private fun resetClientOnFailure(epoch: Long, message: String) {
+        if (clientEpoch.get() != epoch) return
+        clientEpoch.incrementAndGet()
+        val old = client
+        client = null
+        started.set(false)
+        old?.let { c -> runCatching { rpcCloser(c) } }
+        _authState.value = TelegramAuthState.Error(message)
+    }
 
     @Synchronized
     fun start() {
@@ -77,38 +119,41 @@ class TelegramManager private constructor(private val appContext: Context) {
         }
         if (started.getAndSet(true)) return
 
+        val epoch = clientEpoch.incrementAndGet()
         try {
-            Client.execute(TdApi.SetLogVerbosityLevel(1))
-            client = Client.create(
-                { update -> onUpdate(update) },
+            client = clientFactory(
+                { update -> if (clientEpoch.get() == epoch) onUpdate(update, epoch) },
                 { exception ->
-                    Log.e(TAG, "TDLib uncaught exception: ${exception.message}", exception)
-                    _authState.value = TelegramAuthState.Error(exception.message ?: "TDLib error")
+                    if (clientEpoch.get() == epoch) {
+                        runCatching { Log.e(TAG, "TDLib uncaught exception: ${exception.message}", exception) }
+                        resetClientOnFailure(epoch, exception.message ?: "TDLib error")
+                    }
                 },
-                null,
             )
             scope.launch {
                 applySavedProxy()
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize TDLib client: ${e.message}", e)
-            _authState.value = TelegramAuthState.Error(e.message ?: "Failed to start Telegram client")
+        } catch (t: Throwable) {
+            if (t is CancellationException && t !is TimeoutCancellationException) throw t
+            runCatching { Log.e(TAG, "Failed to initialize TDLib client: ${t.message}", t) }
+            resetClientOnFailure(epoch, t.message ?: "Failed to start Telegram client")
         }
     }
 
     @Synchronized
     fun restart() {
+        clientEpoch.incrementAndGet()
         started.set(false)
-        runCatching { client?.send(TdApi.Close(), null) }
+        client?.let { c -> runCatching { rpcCloser(c) } }
         client = null
         _authState.value = TelegramAuthState.Uninitialized
         start()
     }
 
-    private fun onUpdate(update: TdApi.Object) {
+    private fun onUpdate(update: TdApi.Object, epoch: Long) {
         when (update) {
             is TdApi.UpdateAuthorizationState -> {
-                handleAuthState(update.authorizationState)
+                handleAuthState(update.authorizationState, epoch)
             }
             is TdApi.UpdateConnectionState -> {
                 val stateName = when (update.state) {
@@ -127,12 +172,13 @@ class TelegramManager private constructor(private val appContext: Context) {
         }
     }
 
-    private fun handleAuthState(state: TdApi.AuthorizationState) {
+    private fun handleAuthState(state: TdApi.AuthorizationState, epoch: Long) {
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 scope.launch {
-                    val dbDir = File(appContext.filesDir, "tdlib_db").apply { mkdirs() }
-                    val filesDir = File(appContext.cacheDir, "tdlib_files").apply { mkdirs() }
+                    val (dbDir, filesDir) = tdDirsProvider()
+                    dbDir.mkdirs()
+                    filesDir.mkdirs()
                     val params = TdApi.SetTdlibParameters().apply {
                         useTestDc = false
                         databaseDirectory = dbDir.absolutePath
@@ -150,10 +196,11 @@ class TelegramManager private constructor(private val appContext: Context) {
                         systemVersion = Build.VERSION.RELEASE ?: "Unknown"
                         applicationVersion = "0.14.1"
                     }
-                    runCatching {
+                    try {
                         send(params)
-                    }.onFailure {
-                        _authState.value = TelegramAuthState.Error("Failed to set TDLib parameters: ${it.message}")
+                    } catch (t: Throwable) {
+                        if (t is CancellationException && t !is TimeoutCancellationException) throw t
+                        resetClientOnFailure(epoch, "Failed to set TDLib parameters: ${t.message}")
                     }
                 }
             }
@@ -187,19 +234,19 @@ class TelegramManager private constructor(private val appContext: Context) {
     suspend fun <R : TdApi.Object> send(query: TdApi.Function<R>, timeoutMs: Long = 20_000): R =
         withTimeout(timeoutMs) {
             suspendCancellableCoroutine { cont ->
-                val c = client ?: run {
+                val c = currentClient() ?: run {
                     cont.resumeWithException(IllegalStateException("TDLib client not initialized"))
                     return@suspendCancellableCoroutine
                 }
-                c.send(query, { result ->
-                    if (!cont.isActive) return@send
+                rpcSender(c, query) { result ->
+                    if (!cont.isActive) return@rpcSender
                     if (result is TdApi.Error) {
                         cont.resumeWithException(IOException(result.message ?: "Telegram error code ${result.code}"))
                     } else {
                         @Suppress("UNCHECKED_CAST")
                         cont.resume(result as R)
                     }
-                })
+                }
             }
         }
 
@@ -293,7 +340,9 @@ class TelegramManager private constructor(private val appContext: Context) {
     fun parseProxyUrl(raw: String): ParsedProxy? = Companion.parseProxyUrl(raw)
 
     suspend fun applySavedProxy() {
-        val prefs = com.cadence.music.data.prefs.Prefs(appContext)
+        savedProxyApplier?.let { it(); return }
+        val ctx = appContext ?: return
+        val prefs = com.cadence.music.data.prefs.Prefs(ctx)
         if (!prefs.tgProxyEnabled || prefs.tgProxyHost.isBlank()) {
             disableProxy()
             return
@@ -305,7 +354,7 @@ class TelegramManager private constructor(private val appContext: Context) {
                 addMtprotoProxy(prefs.tgProxyHost, prefs.tgProxyPort, prefs.tgProxySecret)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to apply saved proxy: ${e.message}", e)
+            runCatching { Log.e(TAG, "Failed to apply saved proxy: ${e.message}", e) }
         }
     }
 
@@ -398,34 +447,29 @@ class TelegramManager private constructor(private val appContext: Context) {
         return result
     }
 
-    /** Searches and paginates all audio messages in the given chat. */
-    suspend fun getAudioMessages(chatId: Long, maxCount: Int = 500): List<TdApi.Message> {
-        if (!isReady()) return emptyList()
+    /** Searches and paginates all audio messages in the given chat. Throws on not-ready or TDLib errors. */
+    suspend fun getAudioMessages(chatId: Long, maxCount: Int = Int.MAX_VALUE): List<TdApi.Message> {
+        if (!isReady()) throw IllegalStateException("Telegram client not ready")
         val result = mutableListOf<TdApi.Message>()
         var fromMessageId = 0L
-        var offset = 0
+        val seenFromIds = HashSet<Long>()
         while (result.size < maxCount) {
             val batchSize = minOf(100, maxCount - result.size)
-            val found = runCatching {
-                send(
-                    TdApi.SearchChatMessages(
-                        chatId,
-                        null,
-                        "",
-                        null,
-                        fromMessageId,
-                        offset,
-                        batchSize,
-                        TdApi.SearchMessagesFilterAudio(),
-                    )
+            val found = send(
+                TdApi.SearchChatMessages(
+                    chatId,
+                    null,
+                    "",
+                    null,
+                    fromMessageId,
+                    0,
+                    batchSize,
+                    TdApi.SearchMessagesFilterAudio(),
                 )
-            }.getOrNull() ?: break
-
-            if (found.messages.isEmpty()) break
+            )
             result.addAll(found.messages)
-            if (found.nextFromMessageId == 0L || found.nextFromMessageId == fromMessageId) break
+            if (found.nextFromMessageId == 0L || !seenFromIds.add(found.nextFromMessageId)) break
             fromMessageId = found.nextFromMessageId
-            offset = 0
         }
         return result
     }
@@ -461,31 +505,65 @@ class TelegramManager private constructor(private val appContext: Context) {
         return downloaded?.local?.path?.takeIf { it.isNotEmpty() && File(it).exists() }
     }
 
-    fun downloadFileAsync(fileId: Int) {
-        scope.launch {
-            runCatching {
-                downloadFile(fileId, priority = 16, offset = 0, limit = 0, synchronous = false)
+    private val asyncDownloadQueue = Channel<Int>(Channel.UNLIMITED)
+    private val queuedAsyncFileIds = ConcurrentHashMap.newKeySet<Int>()
+    private val asyncWorkersStarted = AtomicBoolean(false)
+
+    private fun ensureAsyncDownloadWorkers() {
+        if (asyncWorkersStarted.getAndSet(true)) return
+        repeat(ASYNC_DOWNLOAD_CONCURRENCY) {
+            scope.launch {
+                for (fileId in asyncDownloadQueue) {
+                    try {
+                        downloadFile(fileId, priority = 16, offset = 0, limit = 0, synchronous = false)
+                    } catch (e: CancellationException) {
+                        if (e !is TimeoutCancellationException) throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        queuedAsyncFileIds.remove(fileId)
+                    }
+                }
             }
         }
     }
 
-    private val artworkPrefs by lazy {
-        appContext.getSharedPreferences("cadence_tg_artwork", Context.MODE_PRIVATE)
+    fun downloadFileAsync(fileId: Int) {
+        if (!queuedAsyncFileIds.add(fileId)) return
+        ensureAsyncDownloadWorkers()
+        asyncDownloadQueue.trySend(fileId)
     }
 
+    private val artworkPrefs by lazy {
+        appContext?.getSharedPreferences("cadence_tg_artwork", Context.MODE_PRIVATE)
+    }
+    private val artworkFallback = ConcurrentHashMap<String, String>()
+
     fun registerAudioArtwork(audioRemoteId: String, thumbRemoteId: String) {
-        artworkPrefs.edit().putString("audio_$audioRemoteId", thumbRemoteId).apply()
+        val prefs = artworkPrefs
+        if (prefs != null) prefs.edit().putString("audio_$audioRemoteId", thumbRemoteId).apply()
+        else artworkFallback["audio_$audioRemoteId"] = thumbRemoteId
     }
 
     fun getAudioArtwork(audioRemoteId: String): String? =
-        artworkPrefs.getString("audio_$audioRemoteId", null)
+        artworkPrefs?.getString("audio_$audioRemoteId", null) ?: artworkFallback["audio_$audioRemoteId"]
 
     fun registerChatArtwork(chatKey: String, photoRemoteId: String) {
-        artworkPrefs.edit().putString("chat_$chatKey", photoRemoteId).apply()
+        val prefs = artworkPrefs
+        if (prefs != null) prefs.edit().putString("chat_$chatKey", photoRemoteId).apply()
+        else artworkFallback["chat_$chatKey"] = photoRemoteId
     }
 
     fun getChatArtwork(chatKey: String): String? =
-        artworkPrefs.getString("chat_$chatKey", null)
+        artworkPrefs?.getString("chat_$chatKey", null) ?: artworkFallback["chat_$chatKey"]
+
+    internal fun shutdownForTest() {
+        clientEpoch.incrementAndGet()
+        asyncDownloadQueue.close()
+        client?.let { c -> runCatching { rpcCloser(c) } }
+        client = null
+        started.set(false)
+        scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
 
     suspend fun getLocalFilePath(remoteFileId: String): String? {
         val cachedId = remoteFileMap[remoteFileId] ?: runCatching {
@@ -506,6 +584,7 @@ class TelegramManager private constructor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "TelegramManager"
+        private const val ASYNC_DOWNLOAD_CONCURRENCY = 4
 
         @Volatile private var instance: TelegramManager? = null
 
@@ -516,6 +595,14 @@ class TelegramManager private constructor(private val appContext: Context) {
                     it.start()
                 }
             }
+
+        private fun isTelegramHost(host: String?): Boolean =
+            host != null && (
+                host.equals("t.me", ignoreCase = true) ||
+                    host.endsWith(".t.me", ignoreCase = true) ||
+                    host.equals("telegram.me", ignoreCase = true) ||
+                    host.endsWith(".telegram.me", ignoreCase = true)
+                )
 
         fun parseProxyUrl(raw: String): ParsedProxy? {
             val text = raw.trim()
@@ -535,7 +622,7 @@ class TelegramManager private constructor(private val appContext: Context) {
                 }
 
                 val isTgProxy = text.startsWith("tg://proxy", ignoreCase = true) ||
-                    (uri.host?.endsWith("t.me") == true || uri.host?.endsWith("telegram.me") == true) && uri.path == "/proxy"
+                    isTelegramHost(uri.host) && uri.path == "/proxy"
                 if (isTgProxy) {
                     val server = queryParams["server"] ?: return null
                     val port = queryParams["port"]?.toIntOrNull() ?: 443
@@ -544,7 +631,7 @@ class TelegramManager private constructor(private val appContext: Context) {
                 }
 
                 val isTgSocks = text.startsWith("tg://socks", ignoreCase = true) ||
-                    (uri.host?.endsWith("t.me") == true || uri.host?.endsWith("telegram.me") == true) && uri.path == "/socks"
+                    isTelegramHost(uri.host) && uri.path == "/socks"
                 if (isTgSocks) {
                     val server = queryParams["server"] ?: return null
                     val port = queryParams["port"]?.toIntOrNull() ?: 1080
