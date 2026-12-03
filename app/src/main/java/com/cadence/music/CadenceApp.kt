@@ -1,18 +1,21 @@
 package com.cadence.music
 
 import android.Manifest
-import android.app.DownloadManager
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -27,6 +30,7 @@ import com.cadence.music.data.metadata.ArtResolver
 import com.cadence.music.data.metadata.MetadataSync
 import com.cadence.music.data.prefs.Prefs
 import com.cadence.music.data.prefs.cacheBytes
+import com.cadence.music.data.prefs.canUseFallbackUrl
 import com.cadence.music.data.source.LocalSource
 import com.cadence.music.data.update.UpdateStatus
 import com.cadence.music.data.update.UpdateStatus.Available
@@ -34,19 +38,24 @@ import com.cadence.music.data.update.UpdateStatus.Checking
 import com.cadence.music.data.update.UpdateStatus.Failed
 import com.cadence.music.data.update.UpdateStatus.Idle
 import com.cadence.music.data.update.UpdateStatus.UpToDate
+import com.cadence.music.data.update.downloadTrustedRelease
 import com.cadence.music.data.update.fetchLatest
 import com.cadence.music.data.update.isNewerTag
+import com.cadence.music.data.update.isSafeUpdateTag
 import com.cadence.music.data.update.isTrustedReleaseUrl
 import com.cadence.music.data.update.pickApkAsset
+import com.cadence.music.data.update.sha256Hex
 import com.cadence.music.playback.PlayerConnection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class CadenceApp : Application(), coil.ImageLoaderFactory {
@@ -54,7 +63,7 @@ class CadenceApp : Application(), coil.ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onCreate() {
         super.onCreate()
@@ -124,36 +133,28 @@ class CadenceApp : Application(), coil.ImageLoaderFactory {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    /** Heads-up "update available": tap lands on About, Download enqueues the APK. */
+    /** Heads-up "update available": tap lands on About, Download starts the APK fetch. */
     private fun postUpdateNotification(tag: String, assetUrl: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        nm.createNotificationChannel(
-            android.app.NotificationChannel("updates", "Updates", android.app.NotificationManager.IMPORTANCE_HIGH)
-        )
-        val openAbout = android.app.PendingIntent.getActivity(
+        val openAbout = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java)
                 .putExtra("open_about", true)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val download = android.app.PendingIntent.getBroadcast(
+        val download = PendingIntent.getBroadcast(
             this, tag.hashCode(),
             Intent(this, com.cadence.music.data.update.UpdateDownloadReceiver::class.java)
                 .putExtra("tag", tag)
                 .putExtra("assetUrl", assetUrl),
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        nm.notify(
-            "update".hashCode(),
-            android.app.Notification.Builder(this, "updates")
-                .setContentTitle("Cadence $tag available")
-                .setContentText("Tap to see what's new, or download directly.")
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentIntent(openAbout)
-                .setAutoCancel(true)
-                .addAction(android.R.drawable.stat_sys_download, "Download", download)
-                .build(),
+        postUpdateStatusNotification(
+            context = this,
+            title = "Cadence $tag available",
+            text = "Tap to see what's new, or download directly.",
+            contentIntent = openAbout,
+            action = NotificationCompat.Action(android.R.drawable.stat_sys_download, "Download", download),
         )
     }
 
@@ -199,12 +200,15 @@ class AppContainer(app: Application) {
         for (entry in prefs.servers) {
             val sec = entry.secondaryUrl?.trimEnd('/') ?: continue
             val prim = entry.url.trimEnd('/')
-            if (urlUnderBase(uriStr, prim)) {
-                val fallbackStr = sec + uriStr.substring(prim.length)
-                return android.net.Uri.parse(fallbackStr)
-            } else if (urlUnderBase(uriStr, sec)) {
-                val fallbackStr = prim + uriStr.substring(sec.length)
-                return android.net.Uri.parse(fallbackStr)
+            val fallbackStr = when {
+                urlUnderBase(uriStr, prim) -> sec + uriStr.substring(prim.length)
+                urlUnderBase(uriStr, sec) -> prim + uriStr.substring(sec.length)
+                else -> continue
+            }
+            return if (canUseFallbackUrl(uriStr, fallbackStr, entry.allowInsecureHttpFallback)) {
+                fallbackStr.toUri()
+            } else {
+                null
             }
         }
         return null
@@ -218,7 +222,7 @@ class AppContainer(app: Application) {
             val prim = entry.url.trimEnd('/')
             if (urlUnderBase(failedStr, prim) && urlUnderBase(fallbackStr, sec)) {
                 // Marked active only when it is not a cleartext downgrade (checked in
-                // markActiveUrl); the fallback is still used for this stream anyway.
+                // markActiveUrl).
                 library.markActiveUrl(entry.id, entry.secondaryUrl)
                 break
             } else if (urlUnderBase(failedStr, sec) && urlUnderBase(fallbackStr, prim)) {
@@ -230,16 +234,18 @@ class AppContainer(app: Application) {
 
     private val _updateStatus = MutableStateFlow<UpdateStatus>(Idle)
     val updateStatus: StateFlow<UpdateStatus> = _updateStatus
+    private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeDownloads = HashMap<String, Job>()
 
     fun installedVersion(): String = runCatching {
         val pm = appContext.packageManager
-        val info = if (android.os.Build.VERSION.SDK_INT >= 33) {
-            pm.getPackageInfo(appContext.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0))
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(appContext.packageName, 0)
         }
-        info.versionName ?: "0.2.0"
-    }.getOrDefault("0.2.0")
+        info.versionName ?: "0.19.0-beta.1"
+    }.getOrDefault("0.19.0-beta.1")
 
     /** Runs one check; every failure path lands on Failed, never throws. */
     suspend fun refreshUpdateStatus() {
@@ -257,27 +263,144 @@ class AppContainer(app: Application) {
         _updateStatus.value = status
     }
 
-    /** Enqueues the APK in DownloadManager; progress/completion UI is the system's. */
+    /**
+     * Streams and verifies the release APK directly into app-private storage,
+     * rejecting untrusted URLs/redirects and package/signature mismatches.
+     */
     fun downloadUpdate(tag: String, assetUrl: String) {
-        val file = File(appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "cadence-$tag.apk")
-        if (file.exists()) file.delete()
-        val req = DownloadManager.Request(Uri.parse(assetUrl))
-            .setTitle("Cadence $tag")
-            .setDescription("App update")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_DOWNLOADS, "cadence-$tag.apk")
-            .setMimeType("application/vnd.android.package-archive")
-        (appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+        launchUpdateDownload(tag, assetUrl)
     }
 
-    /** In-app install intent for a finished download; null when the file is absent. */
+    internal fun launchUpdateDownload(tag: String, assetUrl: String): Job {
+        require(isSafeUpdateTag(tag)) { "Unsafe update tag" }
+        require(isTrustedReleaseUrl(assetUrl)) { "Untrusted update URL" }
+        synchronized(activeDownloads) {
+            val existing = activeDownloads[tag]
+            if (existing != null && existing.isActive) return existing
+            lateinit var job: Job
+            job = updateScope.launch {
+                try {
+                    downloadAndVerifyUpdate(tag, assetUrl)
+                } catch (_: Throwable) {
+                    // Errors clean up staging files inside downloadAndVerifyUpdate; avoid crashing appScope.
+                } finally {
+                    synchronized(activeDownloads) {
+                        if (activeDownloads[tag] === job) activeDownloads.remove(tag)
+                    }
+                }
+            }
+            activeDownloads[tag] = job
+            return job
+        }
+    }
+
+    private fun downloadAndVerifyUpdate(tag: String, assetUrl: String) {
+        cleanupLegacyExternalUpdates()
+        val updatesDir = File(appContext.filesDir, "updates").apply { mkdirs() }
+        val canonicalDir = updatesDir.canonicalFile
+        val target = File(updatesDir, "cadence-$tag.apk")
+        val tmp = File(updatesDir, "cadence-$tag.tmp.apk")
+        if (target.canonicalFile.parentFile != canonicalDir || tmp.canonicalFile.parentFile != canonicalDir) {
+            throw SecurityException("Invalid update staging path")
+        }
+        updatesDir.listFiles()?.forEach { f ->
+            if (f.name != target.name && f.name != tmp.name) f.delete()
+        }
+        if (target.exists()) {
+            if (isVerifiedUpdateApk(target)) {
+                postUpdateReadyNotification(tag)
+                return
+            }
+            target.delete()
+        }
+        tmp.delete()
+        downloadTrustedRelease(assetUrl, tmp, maxRedirects = 5)
+        if (!isVerifiedUpdateApk(tmp)) {
+            tmp.delete()
+            throw SecurityException("Downloaded update failed package/signature verification")
+        }
+        target.delete()
+        if (!tmp.renameTo(target) || !isVerifiedUpdateApk(target)) {
+            tmp.delete()
+            target.delete()
+            throw IOException("Failed to stage verified update APK")
+        }
+        postUpdateReadyNotification(tag)
+    }
+
+    /** In-app install intent for a verified download; null (and deletes) if absent or invalid. */
     fun installIntent(tag: String): Intent? {
-        val file = File(appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "cadence-$tag.apk")
+        if (!isSafeUpdateTag(tag)) return null
+        cleanupLegacyExternalUpdates()
+        val updatesDir = File(appContext.filesDir, "updates")
+        val file = File(updatesDir, "cadence-$tag.apk")
         if (!file.exists()) return null
+        if (file.canonicalFile.parentFile != updatesDir.canonicalFile || !isVerifiedUpdateApk(file)) {
+            file.delete()
+            return null
+        }
         val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.files", file)
         return Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    private fun cleanupLegacyExternalUpdates() {
+        val legacyDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return
+        legacyDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("cadence-") && f.name.endsWith(".apk")) f.delete()
+        }
+    }
+
+    private fun isVerifiedUpdateApk(apkFile: File): Boolean = runCatching {
+        val archive = packageInfoWithSigners(apkFile.absolutePath) ?: return false
+        if (archive.packageName != appContext.packageName) return false
+        val installed = packageInfoWithSigners(null) ?: return false
+        val archiveCerts = signingCertDigests(archive)
+        val installedCerts = signingCertDigests(installed)
+        installedCerts.isNotEmpty() && archiveCerts == installedCerts
+    }.getOrDefault(false)
+
+    private fun packageInfoWithSigners(archivePath: String?): android.content.pm.PackageInfo? {
+        val pm = appContext.packageManager
+        return if (Build.VERSION.SDK_INT >= 33) {
+            val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            if (archivePath != null) pm.getPackageArchiveInfo(archivePath, flags)
+            else pm.getPackageInfo(appContext.packageName, flags)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+            else PackageManager.GET_SIGNATURES
+            @Suppress("DEPRECATION")
+            if (archivePath != null) pm.getPackageArchiveInfo(archivePath, flags)
+            else pm.getPackageInfo(appContext.packageName, flags)
+        }
+    }
+
+    private fun signingCertDigests(info: android.content.pm.PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        return sigs?.map { sha256Hex(it.toByteArray()) }?.toSet().orEmpty()
+    }
+
+    private fun postUpdateReadyNotification(tag: String) {
+        val install = installIntent(tag) ?: return
+        val pi = PendingIntent.getActivity(
+            appContext,
+            tag.hashCode(),
+            install,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        postUpdateStatusNotification(
+            context = appContext,
+            title = "Cadence $tag ready",
+            text = "Tap to install update.",
+            contentIntent = pi,
+        )
     }
 
     fun filesDir(): File = appContext.filesDir
@@ -340,5 +463,33 @@ class AppContainer(app: Application) {
 
     fun refreshTheme() {
         themeTick.intValue++
+    }
+}
+
+private fun postUpdateStatusNotification(
+    context: Context,
+    title: String,
+    text: String,
+    contentIntent: PendingIntent,
+    action: NotificationCompat.Action? = null,
+) {
+    if (Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+        return
+    }
+    runCatching {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel("updates", "Updates", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val builder = NotificationCompat.Builder(context, "updates")
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+        if (action != null) builder.addAction(action)
+        nm.notify("update".hashCode(), builder.build())
     }
 }
