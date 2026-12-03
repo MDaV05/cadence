@@ -2,12 +2,17 @@ package com.cadence.music.playback
 
 import android.content.ComponentName
 import android.content.Context
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.cadence.music.data.downloads.mimeForExtension
 import com.cadence.music.data.source.Track
@@ -17,12 +22,124 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+private const val SCROBBLE_MAX_MS = 240_000L
+private const val MIN_LISTEN_MS = 1_000L
+private const val DURATION_WAIT_MS = 5_000L
+private const val SLEEP_FADE_MS = 15_000L
+
+internal fun calculateVolumeRamp(remainingMs: Long, fadeDurationMs: Long = SLEEP_FADE_MS): Float {
+    if (remainingMs >= fadeDurationMs) return 1.0f
+    if (remainingMs <= 0L || fadeDurationMs <= 0L) return 0.0f
+    return (remainingMs.toFloat() / fadeDurationMs.toFloat()).coerceIn(0.0f, 1.0f)
+}
+
+internal fun listenThresholdMs(durationMs: Long): Long {
+    val halfOrCap = if (durationMs > 0L) minOf(durationMs / 2L, SCROBBLE_MAX_MS) else SCROBBLE_MAX_MS
+    val minFloor = if (durationMs > 0L) minOf(MIN_LISTEN_MS, durationMs) else MIN_LISTEN_MS
+    return halfOrCap.coerceAtLeast(minFloor)
+}
+
+internal fun playNextInsertIndex(mediaItemCount: Int, currentMediaItemIndex: Int): Int {
+    if (mediaItemCount <= 0) return 0
+    return (currentMediaItemIndex + 1).coerceIn(0, mediaItemCount)
+}
+
+/** Pause-aware active playing elapsed time tracker for scrobble / play-count gating. */
+internal class ListenTracker(
+    private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    var mediaId: String? = null
+        private set
+    var completed: Boolean = false
+        private set
+    var generation: Long = 0L
+        private set
+
+    private var accumulatedPlayMs: Long = 0L
+    private var playStartedAtMs: Long? = null
+
+    fun startTrack(mediaId: String?, isPlaying: Boolean, now: Long = nowMs()) {
+        generation++
+        this.mediaId = mediaId
+        accumulatedPlayMs = 0L
+        completed = false
+        playStartedAtMs = if (mediaId != null && isPlaying) now else null
+    }
+
+    fun onPlayingChanged(isPlaying: Boolean, now: Long = nowMs()) {
+        if (mediaId == null || completed) {
+            playStartedAtMs = null
+            return
+        }
+        if (isPlaying) {
+            if (playStartedAtMs == null) playStartedAtMs = now
+        } else {
+            playStartedAtMs?.let { accumulatedPlayMs += (now - it).coerceAtLeast(0L) }
+            playStartedAtMs = null
+        }
+    }
+
+    fun elapsedPlayMs(now: Long = nowMs()): Long {
+        val live = playStartedAtMs?.let { (now - it).coerceAtLeast(0L) } ?: 0L
+        return accumulatedPlayMs + live
+    }
+
+    fun remainingToThresholdMs(thresholdMs: Long, now: Long = nowMs()): Long? {
+        if (mediaId == null || completed || playStartedAtMs == null) return null
+        return (thresholdMs - elapsedPlayMs(now)).coerceAtLeast(0L)
+    }
+
+    fun tryComplete(thresholdMs: Long, now: Long = nowMs()): Boolean {
+        if (mediaId == null || completed) return false
+        if (elapsedPlayMs(now) < thresholdMs) return false
+        completed = true
+        playStartedAtMs = null
+        return true
+    }
+}
+
+internal sealed interface PendingPlaybackCommand {
+    data class PlayNow(val tracks: List<Track>, val startIndex: Int) : PendingPlaybackCommand
+    data class PlayNext(val track: Track) : PendingPlaybackCommand
+    data class AddToQueue(val track: Track) : PendingPlaybackCommand
+}
+
+internal class StartupCommandBuffer {
+    private val queue = mutableListOf<PendingPlaybackCommand>()
+
+    val size: Int
+        @Synchronized get() = queue.size
+
+    @Synchronized
+    fun enqueue(command: PendingPlaybackCommand) {
+        if (command is PendingPlaybackCommand.PlayNow && command.tracks.isEmpty()) return
+        queue.add(command)
+    }
+
+    @Synchronized
+    fun drain(): List<PendingPlaybackCommand> {
+        if (queue.isEmpty()) return emptyList()
+        val copy = queue.toList()
+        queue.clear()
+        return copy
+    }
+
+    @Synchronized
+    fun clear() {
+        queue.clear()
+    }
+}
 
 data class NowPlaying(
     val title: String = "",
@@ -31,8 +148,10 @@ data class NowPlaying(
     val shuffle: Boolean = false,
     // Player.REPEAT_MODE_OFF / _ALL / _ONE
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val mediaId: String = "",
 )
 
+@OptIn(UnstableApi::class)
 class PlayerConnection(
     context: Context,
     // Submits one listen; implementers queue it when offline. Called after the
@@ -50,6 +169,7 @@ class PlayerConnection(
             CoroutineExceptionHandler { _, _ -> /* playback glue must never crash the app */ }
     )
     private val appContext = context.applicationContext
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
 
     private val _state = MutableStateFlow(NowPlaying())
     val state: StateFlow<NowPlaying> = _state
@@ -58,6 +178,7 @@ class PlayerConnection(
     /** Milliseconds left on the sleep timer, or null when inactive. */
     val sleepRemainingMs: StateFlow<Long?> = _sleepRemainingMs
     private var sleepJob: Job? = null
+    private var currentFadeFactor: Float = 1.0f
 
     private val _sleepAtTrackEnd = MutableStateFlow(false)
     /** True when the sleep timer is set to pause at the end of the current track. */
@@ -70,10 +191,15 @@ class PlayerConnection(
     private val _queueIndex = MutableStateFlow(0)
     val queueIndexFlow: StateFlow<Int> = _queueIndex
 
-    // Pending "completed listen" for the current item. Cancelled when the user
-    // skips before the threshold so skipped tracks never scrobble or count.
+    // Pending "completed listen" for the current item. Tracks active playing time
+    // across pauses so paused time never advances the scrobble threshold.
+    private val listenTracker = ListenTracker(clockMs)
     private var listenJob: Job? = null
-    private var pendingListenKey: String? = null
+
+    private val startupBuffer = StartupCommandBuffer()
+    private val commandMutex = Mutex()
+    @Volatile private var released = false
+    @Volatile private var connectFailed = false
 
     var controller: MediaController? = null
         private set
@@ -84,22 +210,44 @@ class PlayerConnection(
                 val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
                 MediaController.Builder(appContext, token).buildAsync().await()
             } catch (_: Exception) {
+                connectFailed = true
+                startupBuffer.clear()
                 return@launch // service unavailable; stay inert rather than crash at startup
+            }
+            if (released || !currentCoroutineContext().isActive) {
+                c.release()
+                return@launch
             }
             controller = c
             // Reconnects (e.g. process restart while the service plays on) get
             // no transition event — seed the state from the current item.
             val current = c.currentMediaItem
             _state.value = _state.value.copy(
+                mediaId = current?.mediaId ?: "",
                 title = current?.mediaMetadata?.title?.toString() ?: "",
                 artist = current?.mediaMetadata?.artist?.toString() ?: "",
+                isPlaying = c.isPlaying,
                 shuffle = c.shuffleModeEnabled,
                 repeatMode = c.repeatMode,
             )
             refreshQueue(c)
+            if (currentFadeFactor < 1.0f) {
+                sendSleepFade(c, currentFadeFactor)
+            }
+            current?.let {
+                listenTracker.startTrack(it.mediaId, c.isPlaying, clockMs())
+                if (c.isPlaying) armListenJob(c, it)
+            }
             c.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
+                    listenTracker.onPlayingChanged(isPlaying, clockMs())
+                    if (isPlaying) {
+                        armListenJob(c, c.currentMediaItem)
+                    } else {
+                        listenJob?.cancel()
+                        listenJob = null
+                    }
                 }
 
                 override fun onShuffleModeEnabledChanged(enabled: Boolean) {
@@ -118,8 +266,13 @@ class PlayerConnection(
                     }
                     val title = mediaItem?.mediaMetadata?.title?.toString() ?: ""
                     val artist = mediaItem?.mediaMetadata?.artist?.toString() ?: ""
-                    _state.value = _state.value.copy(title = title, artist = artist)
-                    scheduleListen(mediaItem)
+                    _state.value = _state.value.copy(
+                        mediaId = mediaItem?.mediaId ?: "",
+                        title = title,
+                        artist = artist,
+                    )
+                    listenTracker.startTrack(mediaItem?.mediaId, c.isPlaying, clockMs())
+                    armListenJob(c, mediaItem)
                     refreshQueue(c)
                 }
 
@@ -139,17 +292,19 @@ class PlayerConnection(
                     // an auto transition inside one item is a completed loop.
                     val looped = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
                         oldPosition.mediaItemIndex == newPosition.mediaItemIndex
-                    if (looped &&
-                        newPosition.mediaItem?.mediaId != null &&
-                        newPosition.mediaItem?.mediaId == pendingListenKey
-                    ) {
-                        finishListenNow()
-                        scheduleListen(c.currentMediaItem)
-                    }
-                    // The loop point is the only "completion" repeat-one reports
-                    // — also right after a restart, where no listen was armed.
-                    if (looped && _sleepAtTrackEnd.value) {
-                        endOfTrackPause(c)
+                    if (looped) {
+                        val item = newPosition.mediaItem ?: c.currentMediaItem
+                        if (item != null && item.mediaId == listenTracker.mediaId) {
+                            val durMs = c.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                            if (listenTracker.tryComplete(listenThresholdMs(durMs), clockMs())) {
+                                scope.launch { completeListen(item) }
+                            }
+                        }
+                        listenTracker.startTrack(item?.mediaId, c.isPlaying, clockMs())
+                        armListenJob(c, item)
+                        if (_sleepAtTrackEnd.value) {
+                            endOfTrackPause(c)
+                        }
                     }
                 }
 
@@ -157,52 +312,50 @@ class PlayerConnection(
                     refreshQueue(c)
                 }
             })
+
+            val queued = startupBuffer.drain()
+            if (queued.isNotEmpty()) {
+                commandMutex.withLock {
+                    for (cmd in queued) {
+                        executeCommand(c, cmd)
+                    }
+                }
+            }
         }
     }
 
-    /** Arms the listen timer; a track only scrobbles/counts after [threshold]. */
-    private fun scheduleListen(item: MediaItem?) {
+    /** Arms the listen timer for ONLY the remaining active playing duration. */
+    private fun armListenJob(c: MediaController, item: MediaItem?) {
         listenJob?.cancel()
         listenJob = null
         val key = item?.mediaId
-        pendingListenKey = key
-        val c = controller ?: return
-        if (item == null || key == null) return
+        if (item == null || key.isNullOrEmpty() || !c.isPlaying || listenTracker.completed) return
+        val gen = listenTracker.generation
         listenJob = scope.launch {
             // Transition fires before prepare finishes, so duration isn't known
             // yet — wait for it (or fall back to the 4-minute cap) rather than
             // collapsing the threshold to its minimum.
             var durMs = c.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
             var waitedMs = 0L
-            while (durMs == 0L && waitedMs < DURATION_WAIT_MS) {
+            while (durMs == 0L && waitedMs < DURATION_WAIT_MS && c.isPlaying) {
                 delay(250)
                 waitedMs += 250
                 durMs = c.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
             }
-            if (c.currentMediaItem?.mediaId != key) return@launch
-            // Scrobble rule: half the track or 4 minutes, whichever comes first.
-            // ponytail: capped by duration so sub-second tracks still count.
-            val thresholdMs = minOf(
-                if (durMs > 0) durMs / 2 else SCROBBLE_MAX_MS,
-                SCROBBLE_MAX_MS,
-            ).coerceAtLeast(MIN_LISTEN_MS)
-                .coerceAtMost(durMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
-            delay(thresholdMs)
-            if (c.currentMediaItem?.mediaId != key) return@launch
-            // Paused when the threshold fires (end-of-track sleep parked the
-            // next item at 0:00, or the user paused) — nothing was listened to.
-            if (!c.isPlaying) return@launch
-            listenJob = null
-            completeListen(item)
+            if (listenTracker.generation != gen || c.currentMediaItem?.mediaId != key || !c.isPlaying) {
+                return@launch
+            }
+            val thresholdMs = listenThresholdMs(durMs)
+            val remainingMs = listenTracker.remainingToThresholdMs(thresholdMs, clockMs()) ?: return@launch
+            if (remainingMs > 0L) delay(remainingMs)
+            if (listenTracker.generation != gen || c.currentMediaItem?.mediaId != key || !c.isPlaying) {
+                return@launch
+            }
+            if (listenTracker.tryComplete(thresholdMs, clockMs())) {
+                listenJob = null
+                completeListen(item)
+            }
         }
-    }
-
-    /** Counts an already-completed play immediately (repeat-one loop). */
-    private fun finishListenNow() {
-        listenJob?.cancel()
-        listenJob = null
-        val item = controller?.currentMediaItem ?: return
-        scope.launch { completeListen(item) }
     }
 
     private suspend fun completeListen(item: MediaItem) {
@@ -223,16 +376,8 @@ class PlayerConnection(
     }
 
     fun playNow(tracks: List<Track>, startIndex: Int = 0) {
-        val c = controller ?: return
-        scope.launch {
-            if (tracks.isEmpty()) return@launch
-            val items = tracks.mapNotNull { it.toMediaItem() }
-            if (items.isEmpty()) return@launch
-            val targetIndex = startIndex.coerceIn(0, items.size - 1)
-            c.setMediaItems(items, targetIndex, 0L)
-            c.prepare()
-            c.play()
-        }
+        if (tracks.isEmpty()) return
+        dispatchOrQueue(PendingPlaybackCommand.PlayNow(tracks, startIndex))
     }
 
     fun shuffleAll(tracks: List<Track>) {
@@ -241,19 +386,52 @@ class PlayerConnection(
 
     /** Inserts a track right after the current one without disturbing the rest. */
     fun playNext(track: Track) {
-        val c = controller ?: return
-        scope.launch {
-            val item = track.toMediaItem() ?: return@launch
-            c.addMediaItem(c.currentMediaItemIndex + 1, item)
-        }
+        dispatchOrQueue(PendingPlaybackCommand.PlayNext(track))
     }
 
     /** Appends a track to the end of the queue. */
     fun addToQueue(track: Track) {
-        val c = controller ?: return
+        dispatchOrQueue(PendingPlaybackCommand.AddToQueue(track))
+    }
+
+    private fun dispatchOrQueue(command: PendingPlaybackCommand) {
+        if (released || connectFailed) return
+        val c = controller
+        if (c == null) {
+            startupBuffer.enqueue(command)
+            return
+        }
         scope.launch {
-            val item = track.toMediaItem() ?: return@launch
-            c.addMediaItem(item)
+            commandMutex.withLock {
+                executeCommand(c, command)
+            }
+        }
+    }
+
+    private suspend fun executeCommand(c: MediaController, command: PendingPlaybackCommand) {
+        when (command) {
+            is PendingPlaybackCommand.PlayNow -> {
+                val items = command.tracks.mapNotNull { it.toMediaItem() }
+                if (items.isEmpty()) return
+                val targetIndex = command.startIndex.coerceIn(0, items.size - 1)
+                c.setMediaItems(items, targetIndex, 0L)
+                c.prepare()
+                c.play()
+            }
+            is PendingPlaybackCommand.PlayNext -> {
+                val item = command.track.toMediaItem() ?: return
+                if (c.mediaItemCount == 0) {
+                    c.setMediaItem(item)
+                    c.prepare()
+                    c.play()
+                } else {
+                    c.addMediaItem(playNextInsertIndex(c.mediaItemCount, c.currentMediaItemIndex), item)
+                }
+            }
+            is PendingPlaybackCommand.AddToQueue -> {
+                val item = command.track.toMediaItem() ?: return
+                c.addMediaItem(item)
+            }
         }
     }
 
@@ -295,23 +473,37 @@ class PlayerConnection(
         }
     }
 
+    private fun setSleepFade(factor: Float) {
+        val clamped = factor.coerceIn(0.0f, 1.0f)
+        currentFadeFactor = clamped
+        controller?.let { sendSleepFade(it, clamped) }
+    }
+
+    private fun sendSleepFade(c: MediaController, factor: Float) {
+        c.sendCustomCommand(
+            SessionCommand(PlaybackService.ACTION_SET_SLEEP_FADE, Bundle.EMPTY),
+            Bundle().apply { putFloat(PlaybackService.EXTRA_FADE_FACTOR, factor) },
+        )
+    }
+
     /** Pauses playback after [minutes]; shows remaining time via [sleepRemainingMs] with a gentle 15s volume fade-out. */
     fun startSleepTimer(minutes: Int) {
         cancelSleepTimer()
         if (minutes <= 0) return
         sleepJob = scope.launch {
-            val endAt = System.currentTimeMillis() + minutes * 60_000L
+            val endAt = clockMs() + minutes * 60_000L
             while (true) {
-                val remaining = endAt - System.currentTimeMillis()
+                val remaining = endAt - clockMs()
                 if (remaining <= 0) break
                 _sleepRemainingMs.value = remaining
-                // Gentle fade-out during final 15 seconds
-                controller?.volume = AudioFadeHelper.calculateVolumeRamp(remaining, fadeDurationMs = 15_000L)
-                delay(1_000)
+                // Gentle fade-out during final 15 seconds, multiplied with ReplayGain in PlaybackService.
+                setSleepFade(calculateVolumeRamp(remaining, fadeDurationMs = SLEEP_FADE_MS))
+                delay(minOf(1_000L, remaining))
             }
             _sleepRemainingMs.value = null
             controller?.pause()
-            controller?.volume = 1.0f
+            delay(150L)
+            setSleepFade(1.0f)
         }
     }
 
@@ -331,7 +523,7 @@ class PlayerConnection(
         sleepJob = null
         _sleepRemainingMs.value = null
         _sleepAtTrackEnd.value = false
-        controller?.volume = 1.0f
+        setSleepFade(1.0f)
     }
 
     fun jumpTo(index: Int) {
@@ -344,6 +536,8 @@ class PlayerConnection(
     }
 
     fun release() {
+        released = true
+        startupBuffer.clear()
         listenJob?.cancel()
         cancelSleepTimer()
         controller?.release()
@@ -366,11 +560,5 @@ class PlayerConnection(
                     .build()
             )
             .build()
-    }
-
-    private companion object {
-        const val SCROBBLE_MAX_MS = 240_000L
-        const val MIN_LISTEN_MS = 1_000L
-        const val DURATION_WAIT_MS = 5_000L
     }
 }

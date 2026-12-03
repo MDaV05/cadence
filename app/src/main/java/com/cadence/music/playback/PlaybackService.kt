@@ -1,38 +1,115 @@
 package com.cadence.music.playback
 
 import android.content.Intent
+import android.os.Bundle
+import androidx.annotation.OptIn
+import androidx.core.content.edit
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.cadence.music.CadenceApp
 import com.cadence.music.data.db.TrackEntity
 import com.cadence.music.data.downloads.mimeForExtension
-import com.cadence.music.data.resumeLookupIds
 import com.cadence.music.data.prefs.cacheBytes
+import com.cadence.music.data.resumeLookupIds
+import com.cadence.music.data.source.Track
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import kotlin.math.pow
 
+internal fun replayGainMultiplier(replayGainDb: Float?): Float {
+    if (replayGainDb == null || replayGainDb.isNaN()) return 1.0f
+    return 10.0.pow(replayGainDb.toDouble() / 20.0).toFloat().coerceIn(0.0f, 1.0f)
+}
+
+internal fun combinedVolume(rgGain: Float, fadeFactor: Float): Float =
+    (rgGain.coerceIn(0.0f, 1.0f) * fadeFactor.coerceIn(0.0f, 1.0f)).coerceIn(0.0f, 1.0f)
+
+internal class PlaybackVolumeState {
+    var rgGain: Float = 1.0f
+        private set
+    var fadeFactor: Float = 1.0f
+        private set
+
+    fun setReplayGainDb(db: Float?): Float {
+        rgGain = replayGainMultiplier(db)
+        return combinedVolume(rgGain, fadeFactor)
+    }
+
+    fun setFadeFactor(factor: Float): Float {
+        fadeFactor = factor.coerceIn(0.0f, 1.0f)
+        return combinedVolume(rgGain, fadeFactor)
+    }
+}
+
+internal class PlaybackRetryGuard {
+    private val retriedIds = mutableSetOf<String>()
+    private var pendingRetryId: String? = null
+
+    @Synchronized
+    fun beginRetry(mediaId: String): Boolean = retriedIds.add(mediaId)
+
+    @Synchronized
+    fun markPendingReplace(mediaId: String) {
+        pendingRetryId = mediaId
+    }
+
+    @Synchronized
+    fun onMediaItemTransition(mediaId: String?, isPlaylistChanged: Boolean) {
+        if (isPlaylistChanged && mediaId != null && mediaId == pendingRetryId) {
+            pendingRetryId = null
+            return
+        }
+        pendingRetryId = null
+        retriedIds.clear()
+    }
+
+    @Synchronized
+    fun onPlaybackReady(mediaId: String?) {
+        pendingRetryId = null
+        if (mediaId != null) retriedIds.remove(mediaId)
+    }
+
+    fun shouldApplyReplace(currentMediaId: String?, targetMediaId: String): Boolean =
+        currentMediaId == targetMediaId
+}
+
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
 
     private var session: MediaLibrarySession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var replayGainJob: kotlinx.coroutines.Job? = null
+    private var replayGainJob: Job? = null
+    private var widgetJob: Job? = null
+    private var lastWidgetMediaId: String? = null
+    private var lastWidgetArtUrl: String? = null
+    private val volumeState = PlaybackVolumeState()
+    private val retryGuard = PlaybackRetryGuard()
+
     private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         // saveResumeState() writes resume_* on every transition — must not re-program the EQ.
         when (key) {
@@ -50,10 +127,10 @@ class PlaybackService : MediaLibraryService() {
         val container = (application as? CadenceApp)?.container
         val cacheBytes = container?.prefs?.let { cacheBytes(it.cacheGb, it.cacheUnlimited) }
             ?: cacheBytes(2, false)
-        val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+        val httpFactory = DefaultHttpDataSource.Factory()
             .setConnectTimeoutMs(4000)
             .setReadTimeoutMs(8000)
-            .setAllowCrossProtocolRedirects(true)
+            .setAllowCrossProtocolRedirects(false)
         val baseUpstream: DataSource.Factory = DefaultDataSource.Factory(this, httpFactory)
         val upstream: DataSource.Factory = FallbackDataSource.Factory(
             upstreamFactory = baseUpstream,
@@ -79,18 +156,26 @@ class PlaybackService : MediaLibraryService() {
             .build()
 
         fun attachEq(sessionId: Int) = EqManager.attach(sessionId)
-        val retriedPlaybackIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) = attachEq(audioSessionId)
 
-            override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                retryGuard.onMediaItemTransition(
+                    mediaItem?.mediaId,
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED,
+                )
                 pushWidget(mediaItem, player.isPlaying)
                 applyReplayGain(mediaItem?.mediaId)
                 saveResumeState(player)
-                retriedPlaybackIds.remove(mediaItem?.mediaId)
             }
 
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    retryGuard.onPlaybackReady(player.currentMediaItem?.mediaId)
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
                 val currentItem = player.currentMediaItem ?: return
                 val mediaId = currentItem.mediaId
                 val c = (application as? CadenceApp)?.container ?: return
@@ -98,26 +183,37 @@ class PlaybackService : MediaLibraryService() {
                 val entry = c.prefs.entry(entryId) ?: return
                 if (entry.secondaryUrl.isNullOrBlank()) return
 
-                if (retriedPlaybackIds.add(mediaId)) {
+                if (retryGuard.beginRetry(mediaId)) {
                     c.library.switchActiveUrl(entry.id) ?: return
+                    val resumePositionMs = player.currentPosition.coerceAtLeast(0L)
                     serviceScope.launch {
                         val entity = withContext(Dispatchers.IO) {
                             c.database.trackDao().byServerId(mediaId)
                         }
                         val track = entity?.let {
-                            com.cadence.music.data.source.Track(
-                                key = it.serverId, sourceId = it.sourceId, title = it.title, artist = it.artistName,
-                                album = it.albumName, albumKey = it.albumKey, durationMs = it.durationMs, localPath = null,
+                            Track(
+                                key = it.serverId,
+                                sourceId = it.sourceId,
+                                title = it.title,
+                                artist = it.artistName,
+                                album = it.albumName,
+                                albumKey = it.albumKey,
+                                durationMs = it.durationMs,
+                                localPath = it.path,
                             )
                         }
-                        val newStreamUrl = track?.let { c.library.streamUrlFor(it) }
-                        if (newStreamUrl != null) {
-                            val newItem = currentItem.buildUpon().setUri(newStreamUrl).build()
-                            val curIdx = player.currentMediaItemIndex
-                            player.replaceMediaItem(curIdx, newItem)
-                            player.prepare()
-                            player.play()
+                        val newStreamUrl = track?.let { c.library.streamUrlFor(it) } ?: return@launch
+                        if (!retryGuard.shouldApplyReplace(player.currentMediaItem?.mediaId, mediaId)) {
+                            return@launch
                         }
+                        val curIdx = player.currentMediaItemIndex
+                        if (curIdx !in 0 until player.mediaItemCount) return@launch
+                        val newItem = currentItem.buildUpon().setUri(newStreamUrl).build()
+                        retryGuard.markPendingReplace(mediaId)
+                        player.replaceMediaItem(curIdx, newItem)
+                        if (resumePositionMs > 0L) player.seekTo(curIdx, resumePositionMs)
+                        player.prepare()
+                        player.play()
                     }
                 }
             }
@@ -147,8 +243,34 @@ class PlaybackService : MediaLibraryService() {
                 val trustedByCaller = uid == android.os.Process.myUid() ||
                     uid == SYSTEM_UID || uid == RADIO_UID || controller.isTrusted
                 val trusted = trustedByCaller || isTrustedController(uid, pkg)
-                return if (trusted) super.onConnect(session, controller)
-                else MediaSession.ConnectionResult.reject()
+                if (!trusted) return MediaSession.ConnectionResult.reject()
+                if (uid == android.os.Process.myUid()) {
+                    val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                        .buildUpon()
+                        .add(CMD_SET_SLEEP_FADE)
+                        .build()
+                    return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                        .setAvailableSessionCommands(commands)
+                        .build()
+                }
+                return super.onConnect(session, controller)
+            }
+
+            override fun onCustomCommand(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                customCommand: SessionCommand,
+                args: Bundle,
+            ): ListenableFuture<SessionResult> {
+                if (customCommand.customAction == ACTION_SET_SLEEP_FADE) {
+                    if (controller.uid != android.os.Process.myUid()) {
+                        return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+                    }
+                    val factor = args.getFloat(EXTRA_FADE_FACTOR, 1.0f)
+                    session.player.volume = volumeState.setFadeFactor(factor)
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                return super.onCustomCommand(session, controller, customCommand, args)
             }
 
             /** Lets media buttons / Assistant resume playback after swipe-away or reboot. */
@@ -170,18 +292,22 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
-    private fun pushWidget(mediaItem: androidx.media3.common.MediaItem?, playing: Boolean) {
+    private fun pushWidget(mediaItem: MediaItem?, playing: Boolean) {
         val title = mediaItem?.mediaMetadata?.title?.toString() ?: ""
         val artist = mediaItem?.mediaMetadata?.artist?.toString() ?: ""
         val mediaId = mediaItem?.mediaId
         val c = (application as? CadenceApp)?.container
-        serviceScope.launch {
+        widgetJob?.cancel()
+        widgetJob = serviceScope.launch {
             val artUrl = if (mediaId != null && c != null) {
                 withContext(Dispatchers.IO) {
-                    val entity = c.database.trackDao().byServerId(mediaId)
-                    if (entity != null) c.artResolver.urlFor(entity) else null
+                    val entity = runCatching { c.database.trackDao().byServerId(mediaId) }.getOrNull()
+                    if (entity != null) runCatching { c.artResolver.urlFor(entity) }.getOrNull() else null
                 }
             } else null
+
+            lastWidgetMediaId = mediaId
+            lastWidgetArtUrl = artUrl
 
             PlayerWidget.push(
                 context = this@PlaybackService,
@@ -196,17 +322,17 @@ class PlaybackService : MediaLibraryService() {
     private fun saveResumeState(player: Player) {
         val sp = getSharedPreferences("cadence", MODE_PRIVATE)
         if (player.mediaItemCount == 0 || player.currentMediaItem == null) {
-            sp.edit().remove("resume_ids").apply()
+            sp.edit { remove("resume_ids") }
             return
         }
         val ids = JSONArray()
         for (i in 0 until player.mediaItemCount) ids.put(player.getMediaItemAt(i).mediaId)
-        sp.edit()
-            .putString("resume_ids", ids.toString())
-            .putInt("resume_index", player.currentMediaItemIndex)
-            .putString("resume_media_id", player.currentMediaItem?.mediaId)
-            .putLong("resume_position_ms", player.currentPosition.coerceAtLeast(0))
-            .apply()
+        sp.edit {
+            putString("resume_ids", ids.toString())
+            putInt("resume_index", player.currentMediaItemIndex)
+            putString("resume_media_id", player.currentMediaItem?.mediaId)
+            putLong("resume_position_ms", player.currentPosition.coerceAtLeast(0))
+        }
     }
 
     /** Rebuilds the last queue with fresh stream URLs so the system can resume playback. */
@@ -244,7 +370,7 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun TrackEntity.toMediaItem(container: com.cadence.music.AppContainer): MediaItem? {
         val uri = path ?: runCatching {
-            val track = com.cadence.music.data.source.Track(
+            val track = Track(
                 key = serverId, sourceId = sourceId, title = title, artist = artistName,
                 album = albumName, albumKey = albumKey, durationMs = durationMs, localPath = null,
             )
@@ -268,13 +394,12 @@ class PlaybackService : MediaLibraryService() {
 
     private fun applyReplayGain(mediaId: String?) {
         val p = getSharedPreferences("cadence", MODE_PRIVATE)
-        if (!p.getBoolean("rg_enabled", false)) {
+        if (!p.getBoolean("rg_enabled", false) || mediaId == null) {
             replayGainJob?.cancel()
-            session?.player?.volume = 1f
+            session?.player?.volume = volumeState.setReplayGainDb(null)
             return
         }
-        if (mediaId == null) return
-        val container = (application as? com.cadence.music.CadenceApp)?.container ?: return
+        val container = (application as? CadenceApp)?.container ?: return
         // Cancel any in-flight lookup so a slow stale read can't overwrite the
         // volume of a track that already transitioned.
         replayGainJob?.cancel()
@@ -285,9 +410,7 @@ class PlaybackService : MediaLibraryService() {
             }
             // Stale lookup (slow IO after a fast skip) must not set the new track's volume.
             if (session?.player?.currentMediaItem?.mediaId != mediaId) return@launch
-            val volume = rg?.let { Math.pow(10.0, it.toDouble() / 20.0).toFloat() }
-                ?.coerceIn(0f, 1f) ?: 1f
-            session?.player?.volume = volume
+            session?.player?.volume = volumeState.setReplayGainDb(rg)
         }
     }
 
@@ -301,13 +424,18 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        widgetJob?.cancel()
+        replayGainJob?.cancel()
         session?.player?.let { p ->
+            saveResumeState(p)
+            val item = p.currentMediaItem
+            val cachedArt = if (item?.mediaId != null && item.mediaId == lastWidgetMediaId) lastWidgetArtUrl else null
             PlayerWidget.push(
                 context = this,
-                title = p.currentMediaItem?.mediaMetadata?.title?.toString() ?: "Cadence",
-                artist = p.currentMediaItem?.mediaMetadata?.artist?.toString() ?: "Ready to play",
+                title = item?.mediaMetadata?.title?.toString() ?: "Cadence",
+                artist = item?.mediaMetadata?.artist?.toString() ?: "Ready to play",
                 playing = false,
-                artUrl = null,
+                artUrl = cachedArt,
             )
         }
         serviceScope.cancel()
@@ -320,6 +448,7 @@ class PlaybackService : MediaLibraryService() {
             player.release()
         }
         session = null
+        StreamCache.release()
         super.onDestroy()
     }
 
@@ -351,11 +480,15 @@ class PlaybackService : MediaLibraryService() {
         return false
     }
 
-    private companion object {
-        const val SYSTEM_UID = 1000  // android.uid.system — hosts SystemUI surfaces
-        const val RADIO_UID = 1002   // android.uid.bluetooth — AVRCP (car + headsets)
+    companion object {
+        const val ACTION_SET_SLEEP_FADE = "com.cadence.music.SET_SLEEP_FADE"
+        const val EXTRA_FADE_FACTOR = "fade_factor"
+        private val CMD_SET_SLEEP_FADE = SessionCommand(ACTION_SET_SLEEP_FADE, Bundle.EMPTY)
+
+        private const val SYSTEM_UID = 1000  // android.uid.system — hosts SystemUI surfaces
+        private const val RADIO_UID = 1002   // android.uid.bluetooth — AVRCP (car + headsets)
         // Platform components that legitimately bind a media session's controller.
-        val TRUSTED_CONTROLLER_PACKAGES = setOf(
+        private val TRUSTED_CONTROLLER_PACKAGES = setOf(
             "com.android.systemui",                     // lock screen / media resumption
             "com.android.bluetooth",                    // AVRCP (car + headsets)
             "com.google.android.projection.gearhead",   // Android Auto
