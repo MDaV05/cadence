@@ -8,8 +8,21 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.google.services)
-    alias(libs.plugins.firebase.crashlytics)
+}
+
+// Apply proprietary Firebase/Google Services plugins only when building github
+// flavor (directly or via aggregate assemble/bundle/install tasks), keeping
+// F-Droid scans and builds free of google-services.json requirements.
+val requestedTasks = gradle.startParameter.taskNames
+val wantsGithub = requestedTasks.any { it.contains("github", ignoreCase = true) } ||
+    (requestedTasks.none { it.contains("fdroid", ignoreCase = true) } &&
+        requestedTasks.any { name ->
+            val leaf = name.substringAfterLast(':')
+            leaf.startsWith("assemble") || leaf.startsWith("bundle") || leaf.startsWith("install")
+        })
+if (wantsGithub) {
+    apply(plugin = libs.plugins.google.services.get().pluginId)
+    apply(plugin = libs.plugins.firebase.crashlytics.get().pluginId)
 }
 
 // Monotonic version code from commit count (+100 so it always exceeds the
@@ -31,7 +44,7 @@ android {
         versionCode = commitCount + 100
         // Tag builds (v1.2.3) take the version name from the tag; local builds get the default.
         val ciTag = System.getenv("GITHUB_REF_NAME")?.takeIf { it.matches(Regex("v\\d+\\.\\d+.*")) }
-        versionName = ciTag?.removePrefix("v") ?: "0.18.0"
+        versionName = ciTag?.removePrefix("v") ?: "0.19.0-beta.1"
     }
 
     packaging {
@@ -132,11 +145,19 @@ dependencies {
     // JVM real org.json so unit tests can exercise toJson/fromJson (android.jar stubs throw).
     testImplementation(libs.json)
 
-    implementation(platform(libs.firebase.bom))
-    implementation(libs.firebase.crashlytics)
-    implementation(libs.firebase.analytics)
+    "githubImplementation"(platform(libs.firebase.bom))
+    "githubImplementation"(libs.firebase.crashlytics)
 
     implementation(files("libs/tdlib-0.1.0.aar"))
+}
+
+// Even when aggregate tasks trigger plugin application, keep F-Droid variants clean.
+tasks.matching { task ->
+    task.name.contains("Fdroid", ignoreCase = true) &&
+        (task.name.contains("GoogleServices", ignoreCase = true) ||
+            task.name.contains("Crashlytics", ignoreCase = true))
+}.configureEach {
+    enabled = false
 }
 
 // SHA-256 of the vendored tdlib-0.1.0.aar. The AAR becomes libtdjni.so in

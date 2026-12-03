@@ -49,7 +49,6 @@ json = { group = "org.json", name = "json", version.ref = "json" }
 palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "palette" }
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-crashlytics = { group = "com.google.firebase", name = "firebase-crashlytics" }
-firebase-analytics = { group = "com.google.firebase", name = "firebase-analytics" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
