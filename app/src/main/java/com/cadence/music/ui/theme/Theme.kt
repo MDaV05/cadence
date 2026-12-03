@@ -2,6 +2,9 @@
 
 package com.cadence.music.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
@@ -12,20 +15,24 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.cadence.music.AppContainer
 import com.cadence.music.R
 import com.cadence.music.data.db.CustomThemeEntity
+import com.cadence.music.data.prefs.Prefs
 
 /**
  * Type personality of a skin. DEFAULT is the platform sans; GEOMETRIC is a
@@ -76,7 +83,7 @@ fun customToSpec(e: CustomThemeEntity) = ThemeSpec(
     layout = runCatching { SkinLayout.valueOf(e.layout) }.getOrDefault(SkinLayout.STANDARD),
 )
 
-// Exactly 5 curated built-in presets with distinct identities:
+// 6 curated built-in presets with distinct identities:
 // 1. Iris: signature Cadence modern brand violet
 // 2. Spotify: streaming dark, geometric type, pill controls, Spotify layout
 // 3. Apple Music: Cupertino crisp red, clean sans, soft corners, Apple layout
@@ -98,7 +105,7 @@ val BUILTIN_THEMES = listOf(
     ThemeSpec(
         id = "spotify",
         name = "Spotify",
-        accentLight = 0xFF1DB954.toInt(),
+        accentLight = 0xFF14823A.toInt(),
         accentDark = 0xFF1ED760.toInt(),
         bgLight = 0xFFFFFFFF.toInt(),
         bgDark = 0xFF121212.toInt(),
@@ -131,7 +138,7 @@ val BUILTIN_THEMES = listOf(
     ThemeSpec(
         id = "studio",
         name = "Studio",
-        accentLight = 0xFF0099B8.toInt(),
+        accentLight = 0xFF007890.toInt(),
         accentDark = 0xFF00E5FF.toInt(),
         bgLight = 0xFFF4F6F8.toInt(),
         bgDark = 0xFF0A0D10.toInt(),
@@ -169,18 +176,23 @@ private val GeometricFamily = FontFamily(
         variationSettings = FontVariation.Settings(FontVariation.weight(700))),
 )
 
-// Fraunces — display sizes want a large optical size axis; the SOFT/WONK
-// axes keep their defaults (soft edges, no wonk).
-private val SerifDisplayFamily = FontFamily(
+private fun frauncesFamily(opsz: Float) = FontFamily(
     Font(R.font.fraunces, FontWeight.Normal,
-        variationSettings = FontVariation.Settings(FontVariation.weight(400), FontVariation.Setting("opsz", 44f))),
+        variationSettings = FontVariation.Settings(FontVariation.weight(400), FontVariation.Setting("opsz", opsz))),
     Font(R.font.fraunces, FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(500), FontVariation.Setting("opsz", 44f))),
+        variationSettings = FontVariation.Settings(FontVariation.weight(500), FontVariation.Setting("opsz", opsz))),
     Font(R.font.fraunces, FontWeight.SemiBold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(600), FontVariation.Setting("opsz", 44f))),
+        variationSettings = FontVariation.Settings(FontVariation.weight(600), FontVariation.Setting("opsz", opsz))),
     Font(R.font.fraunces, FontWeight.Bold,
-        variationSettings = FontVariation.Settings(FontVariation.weight(700), FontVariation.Setting("opsz", 44f))),
+        variationSettings = FontVariation.Settings(FontVariation.weight(700), FontVariation.Setting("opsz", opsz))),
 )
+
+// Fraunces — scale optical size by role so small titles stay readable
+// instead of forcing display hairlines (opsz = 44) down to 16sp.
+private val SerifDisplayFamily = frauncesFamily(44f)
+private val SerifHeadlineFamily = frauncesFamily(28f)
+private val SerifTitleLargeFamily = frauncesFamily(22f)
+private val SerifTitleMediumFamily = frauncesFamily(16f)
 
 // Inter — clean, optical grotesque sans for Apple Music and modern UI
 private val SansFamily = FontFamily(
@@ -233,11 +245,11 @@ internal fun typographyFor(font: SkinFont): Typography {
             displayLarge = base.displayLarge.withFamily(SerifDisplayFamily),
             displayMedium = base.displayMedium.withFamily(SerifDisplayFamily),
             displaySmall = base.displaySmall.withFamily(SerifDisplayFamily),
-            headlineLarge = base.headlineLarge.withFamily(SerifDisplayFamily),
-            headlineMedium = base.headlineMedium.withFamily(SerifDisplayFamily),
-            headlineSmall = base.headlineSmall.withFamily(SerifDisplayFamily),
-            titleLarge = base.titleLarge.withFamily(SerifDisplayFamily),
-            titleMedium = base.titleMedium.withFamily(SerifDisplayFamily),
+            headlineLarge = base.headlineLarge.withFamily(SerifHeadlineFamily),
+            headlineMedium = base.headlineMedium.withFamily(SerifHeadlineFamily),
+            headlineSmall = base.headlineSmall.withFamily(SerifHeadlineFamily),
+            titleLarge = base.titleLarge.withFamily(SerifTitleLargeFamily),
+            titleMedium = base.titleMedium.withFamily(SerifTitleMediumFamily),
         )
         SkinFont.SANS -> base.withAllFamily(SansFamily)
         SkinFont.MONO -> base.withAllFamily(MonoFamily)
@@ -276,10 +288,104 @@ internal fun shapesFor(corners: SkinCorners): Shapes = when (corners) {
 private fun lighten(c: Color, f: Float) = lerp(c, Color.White, f)
 private fun darken(c: Color, f: Float) = lerp(c, Color.Black, f)
 
+internal fun contrastRatio(a: Color, b: Color): Float {
+    val la = a.luminance()
+    val lb = b.luminance()
+    return (maxOf(la, lb) + 0.05f) / (minOf(la, lb) + 0.05f)
+}
+
+internal fun bestOnColor(background: Color): Color =
+    if (contrastRatio(Color.Black, background) > contrastRatio(Color.White, background)) {
+        Color.Black
+    } else {
+        Color.White
+    }
+
+internal fun clampMaxLuminance(
+    color: Color,
+    maxLuminance: Float,
+    base: Color = Color(0xFF121216),
+): Color {
+    val anchor = if (base.luminance() <= maxLuminance) base else Color.Black
+    if (color.luminance() <= maxLuminance) return color
+    var lo = 0f
+    var hi = 1f
+    repeat(14) {
+        val mid = (lo + hi) / 2f
+        if (lerp(anchor, color, mid).luminance() <= maxLuminance) lo = mid else hi = mid
+    }
+    return lerp(anchor, color, lo)
+}
+
+internal fun ensureMinContrastOnDark(
+    foreground: Color,
+    background: Color,
+    minRatio: Float = 4.5f,
+): Color {
+    if (contrastRatio(foreground, background) >= minRatio) return foreground
+    var lo = 0f
+    var hi = 1f
+    repeat(14) {
+        val mid = (lo + hi) / 2f
+        if (contrastRatio(lerp(foreground, Color.White, mid), background) >= minRatio) hi = mid else lo = mid
+    }
+    return lerp(foreground, Color.White, hi)
+}
+
+internal data class NowPlayingPalette(
+    val gradientColors: List<Color>,
+    val colorScheme: ColorScheme,
+)
+
+/**
+ * Builds the scrimmed artwork-tinted backdrop and high-contrast light control
+ * scheme for NowPlayingScreen so white/bright covers stay WCAG-readable in
+ * both Light and Dark themes.
+ */
+internal fun nowPlayingBackdrop(
+    spec: ThemeSpec,
+    artworkAccent: Color?,
+): NowPlayingPalette {
+    val darkBase = clampMaxLuminance(Color(spec.bgDark), maxLuminance = 0.02f)
+    val rawAccent = artworkAccent ?: Color(spec.accentDark)
+    val topStop = clampMaxLuminance(rawAccent, maxLuminance = 0.05f, base = darkBase)
+    val midStop = lerp(topStop, darkBase, 0.55f)
+    val gradientColors = when (spec.layout) {
+        SkinLayout.APPLE -> listOf(topStop, midStop, darkBase, darkBase)
+        SkinLayout.SPOTIFY -> listOf(topStop, midStop, darkBase)
+        SkinLayout.STANDARD, SkinLayout.TURNTABLE -> listOf(lerp(darkBase, topStop, 0.65f), darkBase, darkBase)
+    }
+    val fg = Color(0xFFF5F5F7)
+    val fgVariant = Color(0xFFD2D2DC)
+    val playerPrimary = ensureMinContrastOnDark(Color(spec.accentDark), topStop, minRatio = 4.5f)
+    val scheme = darkColorScheme(
+        primary = playerPrimary,
+        onPrimary = bestOnColor(playerPrimary),
+        primaryContainer = darken(playerPrimary, 0.55f),
+        onPrimaryContainer = lighten(playerPrimary, 0.8f),
+        secondary = lighten(darkBase, 0.7f),
+        secondaryContainer = playerPrimary.copy(alpha = 0.20f),
+        onSecondaryContainer = lighten(playerPrimary, 0.85f),
+        background = darkBase,
+        onBackground = fg,
+        surface = darkBase,
+        onSurface = fg,
+        surfaceVariant = Color(0xFF2B2B33),
+        onSurfaceVariant = fgVariant,
+        surfaceContainer = lighten(darkBase, 0.04f),
+        surfaceContainerLow = darkBase,
+        surfaceContainerHigh = lighten(darkBase, 0.07f),
+        surfaceContainerHighest = lighten(darkBase, 0.10f),
+        outline = lighten(darkBase, 0.50f),
+        outlineVariant = lighten(darkBase, 0.28f),
+    )
+    return NowPlayingPalette(gradientColors, scheme)
+}
+
 internal fun schemeFor(spec: ThemeSpec, dark: Boolean): ColorScheme {
     val accent = Color(if (dark) spec.accentDark else spec.accentLight)
     val bg = Color(if (dark) spec.bgDark else spec.bgLight)
-    val onAccent = if (accent.luminance() > 0.55f) Color.Black else Color.White
+    val onAccent = bestOnColor(accent)
     val onBg = if (dark) lighten(bg, 0.9f) else darken(bg, 0.9f)
     return if (dark) {
         darkColorScheme(
@@ -300,7 +406,8 @@ internal fun schemeFor(spec: ThemeSpec, dark: Boolean): ColorScheme {
             surfaceContainerLow = bg,
             surfaceContainerHigh = lighten(bg, 0.07f),
             surfaceContainerHighest = lighten(bg, 0.10f),
-            outline = lighten(bg, 0.3f),
+            outline = lighten(bg, 0.50f),
+            outlineVariant = lighten(bg, 0.28f),
         )
     } else {
         lightColorScheme(
@@ -322,8 +429,18 @@ internal fun schemeFor(spec: ThemeSpec, dark: Boolean): ColorScheme {
             surfaceContainerHigh = darken(bg, 0.06f),
             surfaceContainerHighest = darken(bg, 0.10f),
             outline = darken(bg, 0.52f),
+            outlineVariant = darken(bg, 0.22f),
         )
     }
+}
+
+internal fun isDarkTheme(prefs: Prefs?, systemDark: Boolean): Boolean =
+    if (prefs?.themeFollowSystem != false) systemDark else prefs.themeDarkOverride
+
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**
@@ -333,20 +450,26 @@ internal fun schemeFor(spec: ThemeSpec, dark: Boolean): ColorScheme {
 @Composable
 fun CadenceTheme(container: AppContainer? = null, content: @Composable () -> Unit) {
     val prefs = container?.prefs
-    val dark = if (prefs?.themeFollowSystem != false) {
-        isSystemInDarkTheme()
-    } else {
-        prefs.themeDarkOverride
-    }
-    val id = prefs?.themeId ?: "iris"
-    // themeTick bumps on every selection/custom-theme change.
+    // themeTick bumps on every selection/custom-theme/dark-override change.
     val tick = container?.themeTick?.intValue ?: 0
+    val systemDark = isSystemInDarkTheme()
+    val dark = remember(tick, systemDark, prefs) { isDarkTheme(prefs, systemDark) }
+    val id = prefs?.themeId ?: "iris"
     val spec = remember(id, tick, container?.customThemes) {
         BUILTIN_THEMES.firstOrNull { it.id == id }
             ?: container?.customThemes
                 ?.firstOrNull { it.name == id.removePrefix("custom:") }
                 ?.let { customToSpec(it) }
             ?: BUILTIN_THEMES.first()
+    }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val activity = view.context.findActivity() ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(activity.window, view)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
     }
     CompositionLocalProvider(LocalSkin provides spec) {
         MaterialTheme(
