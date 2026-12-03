@@ -55,5 +55,47 @@ class ServersTest {
         val parsed = ServerEntry.fromJson(json)
         assertNull(parsed.customName)
         assertNull(parsed.secondaryUrl)
+        assertEquals(false, parsed.allowInsecureHttpFallback)
+    }
+
+    @Test
+    fun `json explicit null fields decode to kotlin null`() {
+        val json = org.json.JSONObject()
+            .put("id", "s2n")
+            .put("type", "SUBSONIC")
+            .put("url", "https://lan:4533")
+            .put("password", org.json.JSONObject.NULL)
+            .put("token", org.json.JSONObject.NULL)
+            .put("userId", org.json.JSONObject.NULL)
+            .put("customName", org.json.JSONObject.NULL)
+            .put("secondaryUrl", org.json.JSONObject.NULL)
+        val parsed = ServerEntry.fromJson(json)
+        assertNull(parsed.password)
+        assertNull(parsed.token)
+        assertNull(parsed.userId)
+        assertNull(parsed.customName)
+        assertNull(parsed.secondaryUrl)
+    }
+
+    @Test
+    fun `allowInsecureHttpFallback round-trips true and defaults false for legacy json`() {
+        val legacyJson = org.json.JSONObject()
+            .put("id", "s3")
+            .put("type", "JELLYFIN")
+            .put("url", "https://wan.example.com")
+            .put("user", "alice")
+        assertEquals(false, ServerEntry.fromJson(legacyJson).allowInsecureHttpFallback)
+
+        val optedIn = ServerEntry(
+            id = "s4",
+            type = ServerType.JELLYFIN,
+            url = "https://wan.example.com",
+            user = "alice",
+            secondaryUrl = "http://lan.local:8096",
+            allowInsecureHttpFallback = true,
+        )
+        val back = ServerEntry.fromJson(optedIn.toJson())
+        assertEquals(true, back.allowInsecureHttpFallback)
+        assertEquals(optedIn, back)
     }
 }

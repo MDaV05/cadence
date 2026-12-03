@@ -82,4 +82,20 @@ class ServerUrlsTest {
         assertEquals(null, sanitizeEntry(badSecondary)?.secondaryUrl)
         assertEquals("http://192.168.1.5:4533", sanitizeEntry(badSecondary)?.url)
     }
+
+    @Test
+    fun `canUseFallbackUrl blocks https to http unless explicitly opted in`() {
+        assertEquals(false, canUseFallbackUrl("https://wan.example.com", "http://lan.local:4533", allowInsecureHttpFallback = false))
+        assertEquals(false, canUseFallbackUrl("HTTPS://wan.example.com/rest", "HTTP://lan.local:4533/rest", allowInsecureHttpFallback = false))
+        assertEquals(true, canUseFallbackUrl("https://wan.example.com", "http://lan.local:4533", allowInsecureHttpFallback = true))
+    }
+
+    @Test
+    fun `canUseFallbackUrl allows same or upgraded schemes and rejects non-http`() {
+        assertEquals(true, canUseFallbackUrl("https://wan.example.com", "https://backup.example.com", allowInsecureHttpFallback = false))
+        assertEquals(true, canUseFallbackUrl("http://lan.local", "https://wan.example.com", allowInsecureHttpFallback = false))
+        assertEquals(true, canUseFallbackUrl("http://lan.local", "http://backup.local", allowInsecureHttpFallback = false))
+        assertEquals(true, canUseFallbackUrl(null, "http://lan.local", allowInsecureHttpFallback = false))
+        assertEquals(false, canUseFallbackUrl("https://wan.example.com", "file:///etc/passwd", allowInsecureHttpFallback = true))
+    }
 }

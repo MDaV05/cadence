@@ -38,3 +38,18 @@ fun canAdoptActiveUrl(from: String?, to: String): Boolean {
     val fromHttps = from?.trim()?.lowercase()?.startsWith("https://") ?: false
     return !fromHttps || to.trim().lowercase().startsWith("https://")
 }
+
+/**
+ * Runtime failover guard: blocks downgrading an active https:// URL to cleartext
+ * http:// unless the user explicitly opted into [allowInsecureHttpFallback] on
+ * that server entry. Non-http(s) schemes are always rejected.
+ */
+fun canUseFallbackUrl(
+    from: String?,
+    to: String,
+    allowInsecureHttpFallback: Boolean = false,
+): Boolean {
+    val toLower = to.trim().lowercase()
+    if (!toLower.startsWith("https://") && !toLower.startsWith("http://")) return false
+    return allowInsecureHttpFallback || canAdoptActiveUrl(from, to)
+}

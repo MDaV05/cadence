@@ -27,24 +27,30 @@ data class ServerEntry(
     val active: Boolean = true,
     val customName: String? = null,
     val secondaryUrl: String? = null,
+    val allowInsecureHttpFallback: Boolean = false,
 ) {
     fun toJson(): org.json.JSONObject = org.json.JSONObject()
         .put("id", id).put("type", type.name).put("url", url).put("user", user)
         .put("password", password).put("token", token).put("userId", userId).put("active", active)
         .put("customName", customName).put("secondaryUrl", secondaryUrl)
+        .put("allowInsecureHttpFallback", allowInsecureHttpFallback)
 
     companion object {
+        private fun org.json.JSONObject.optNullableString(key: String): String? =
+            if (isNull(key)) null else optString(key)
+
         fun fromJson(o: org.json.JSONObject): ServerEntry = ServerEntry(
             id = o.getString("id"),
             type = ServerType.valueOf(o.getString("type")),
             url = o.getString("url"),
             user = o.optString("user", ""),
-            password = o.optString("password", null),
-            token = o.optString("token", null),
-            userId = o.optString("userId", null),
+            password = o.optNullableString("password"),
+            token = o.optNullableString("token"),
+            userId = o.optNullableString("userId"),
             active = o.optBoolean("active", true),
-            customName = o.optString("customName", null)?.ifBlank { null },
-            secondaryUrl = o.optString("secondaryUrl", null)?.ifBlank { null },
+            customName = o.optNullableString("customName")?.ifBlank { null },
+            secondaryUrl = o.optNullableString("secondaryUrl")?.ifBlank { null },
+            allowInsecureHttpFallback = o.optBoolean("allowInsecureHttpFallback", false),
         )
     }
 }
