@@ -1,6 +1,8 @@
 package com.cadence.music.playback
 
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
@@ -10,13 +12,12 @@ import java.io.IOException
  * Media3 DataSource wrapper that catches connection/IO failures on a primary server stream
  * and immediately attempts the request against an alternate / secondary server URL.
  */
+@OptIn(UnstableApi::class)
 class FallbackDataSource(
     private val upstream: DataSource,
     private val resolveFallback: (Uri) -> Uri?,
     private val onFallbackUsed: ((from: Uri, to: Uri) -> Unit)? = null,
 ) : DataSource {
-
-    private var activeSource: DataSource = upstream
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -24,7 +25,6 @@ class FallbackDataSource(
 
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
-        activeSource = upstream
         return try {
             upstream.open(dataSpec)
         } catch (e: IOException) {
@@ -42,17 +42,16 @@ class FallbackDataSource(
     }
 
     @Throws(IOException::class)
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        return activeSource.read(buffer, offset, length)
-    }
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        upstream.read(buffer, offset, length)
 
-    override fun getUri(): Uri? = activeSource.uri
+    override fun getUri(): Uri? = upstream.uri
 
-    override fun getResponseHeaders(): Map<String, List<String>> = activeSource.responseHeaders
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
     @Throws(IOException::class)
     override fun close() {
-        activeSource.close()
+        upstream.close()
     }
 
     class Factory(
