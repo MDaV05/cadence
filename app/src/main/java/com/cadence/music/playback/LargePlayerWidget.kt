@@ -3,7 +3,6 @@ package com.cadence.music.playback
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
-import android.content.Intent
 
 class LargePlayerWidget : AppWidgetProvider() {
 
@@ -11,7 +10,8 @@ class LargePlayerWidget : AppWidgetProvider() {
         PlayerWidget.requestUpdate(context)
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        PlayerWidget.onWidgetDisabled(context)
     }
 }

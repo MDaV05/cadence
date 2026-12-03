@@ -7,15 +7,15 @@
     android:gravity="center_vertical"
     android:paddingStart="12dp"
     android:paddingEnd="12dp"
-    android:paddingTop="8dp"
-    android:paddingBottom="8dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp"
     android:background="@drawable/widget_bg">
 
     <ImageView
         android:id="@+id/w_art"
         android:layout_width="46dp"
         android:layout_height="46dp"
-        android:scaleType="centerCrop"
+        android:scaleType="centerInside"
         android:background="@drawable/widget_art_bg"
         android:src="@drawable/ic_widget_music"
         android:contentDescription="Album Art" />
@@ -59,31 +59,31 @@
 
         <ImageButton
             android:id="@+id/w_prev"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:src="@drawable/ic_widget_prev"
             android:background="?android:selectableItemBackgroundBorderless"
-            android:padding="7dp"
+            android:padding="12dp"
             android:contentDescription="Previous" />
 
         <ImageButton
             android:id="@+id/w_toggle"
-            android:layout_width="42dp"
-            android:layout_height="42dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:src="@drawable/ic_widget_play"
             android:background="@drawable/widget_play_btn_bg"
-            android:padding="9dp"
-            android:layout_marginStart="4dp"
-            android:layout_marginEnd="4dp"
+            android:padding="12dp"
+            android:layout_marginStart="2dp"
+            android:layout_marginEnd="2dp"
             android:contentDescription="Play or Pause" />
 
         <ImageButton
             android:id="@+id/w_next"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:src="@drawable/ic_widget_next"
             android:background="?android:selectableItemBackgroundBorderless"
-            android:padding="7dp"
+            android:padding="12dp"
             android:contentDescription="Next" />
     </LinearLayout>
 </LinearLayout>
