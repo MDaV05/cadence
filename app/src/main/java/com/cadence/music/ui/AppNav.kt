@@ -81,6 +81,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -227,11 +229,11 @@ fun AppNav(
                                 selectedIconColor = MaterialTheme.colorScheme.primary,
                                 selectedTextColor = MaterialTheme.colorScheme.primary,
                                 indicatorColor = Color.Transparent,
-                                unselectedIconColor = Color(0xFFB3B3B3),
-                                unselectedTextColor = Color(0xFFB3B3B3),
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             NavigationBar(
-                                containerColor = Color(0xFF121212),
+                                containerColor = MaterialTheme.colorScheme.background,
                                 tonalElevation = 0.dp,
                             ) {
                                 tabs.forEach { tab ->
@@ -239,7 +241,14 @@ fun AppNav(
                                         selected = current == tab.route,
                                         onClick = { onTabSelect(tab.route) },
                                         icon = { Icon(if (current == tab.route) tab.filled else tab.outlined, null) },
-                                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                                        label = {
+                                            Text(
+                                                tab.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
                                         colors = itemColors,
                                     )
                                 }
@@ -250,16 +259,16 @@ fun AppNav(
                                 selectedIconColor = MaterialTheme.colorScheme.primary,
                                 selectedTextColor = MaterialTheme.colorScheme.primary,
                                 indicatorColor = Color.Transparent,
-                                unselectedIconColor = Color(0xFF8E8E93),
-                                unselectedTextColor = Color(0xFF8E8E93),
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Column {
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
-                                    color = Color.White.copy(alpha = 0.12f),
+                                    color = MaterialTheme.colorScheme.outlineVariant,
                                 )
                                 NavigationBar(
-                                    containerColor = Color(0xFA161618),
+                                    containerColor = MaterialTheme.colorScheme.surface,
                                     tonalElevation = 0.dp,
                                 ) {
                                     tabs.forEach { tab ->
@@ -268,7 +277,14 @@ fun AppNav(
                                             selected = current == tab.route,
                                             onClick = { onTabSelect(tab.route) },
                                             icon = { Icon(if (current == tab.route) tab.filled else tab.outlined, null) },
-                                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                            label = {
+                                                Text(
+                                                    label,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
                                             colors = itemColors,
                                         )
                                     }
@@ -451,12 +467,13 @@ private fun MiniPlayer(
 ) {
     val queue by container.player.queueItems.collectAsStateWithLifecycle()
     val queueIdx by container.player.queueIndexFlow.collectAsStateWithLifecycle()
-    val mediaId = queue.getOrNull(queueIdx)?.mediaId
+    val mediaId = np.mediaId.ifEmpty { null } ?: queue.getOrNull(queueIdx)?.mediaId
 
     when (layout) {
         com.cadence.music.ui.theme.SkinLayout.SPOTIFY -> {
             androidx.compose.material3.Surface(
-                color = Color(0xFF282828),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -485,22 +502,28 @@ private fun MiniPlayer(
                         Text(
                             np.title,
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             np.artist,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFB3B3B3),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Crossfade(targetState = np.isPlaying, label = "miniPlaySpotify") { playing ->
-                        IconButton(onClick = { container.player.togglePlayPause() }) {
+                        IconButton(
+                            onClick = { container.player.togglePlayPause() },
+                            modifier = Modifier.semantics {
+                                stateDescription = if (playing) "Playing" else "Paused"
+                            },
+                        ) {
                             Icon(
                                 if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                "Play/pause",
+                                if (playing) "Pause" else "Play",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(28.dp),
                             )
@@ -512,23 +535,22 @@ private fun MiniPlayer(
         com.cadence.music.ui.theme.SkinLayout.APPLE -> {
             var position by remember { mutableLongStateOf(0L) }
             var duration by remember { mutableLongStateOf(0L) }
-            LaunchedEffect(np.isPlaying) {
-                while (currentCoroutineContext().isActive && np.isPlaying) {
+            LaunchedEffect(mediaId, np.isPlaying) {
+                while (currentCoroutineContext().isActive) {
                     position = container.player.controller?.currentPosition ?: 0L
-                    duration = container.player.controller?.duration?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
+                    duration = container.player.controller?.duration
+                        ?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
+                    if (!np.isPlaying) break
                     delay(500)
                 }
-            }
-            LaunchedEffect(np.title) {
-                position = container.player.controller?.currentPosition ?: 0L
-                duration = container.player.controller?.duration?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
             }
             val progress = if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
             androidx.compose.material3.Surface(
-                color = Color(0xFF1C1C1E).copy(alpha = 0.95f),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.95f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.12f)),
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                 shadowElevation = 6.dp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -558,22 +580,28 @@ private fun MiniPlayer(
                             Text(
                                 np.title,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 np.artist,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF8E8E93),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Crossfade(targetState = np.isPlaying, label = "miniPlayApple") { playing ->
-                            IconButton(onClick = { container.player.togglePlayPause() }) {
+                            IconButton(
+                                onClick = { container.player.togglePlayPause() },
+                                modifier = Modifier.semantics {
+                                    stateDescription = if (playing) "Playing" else "Paused"
+                                },
+                            ) {
                                 Icon(
                                     if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    "Play/pause",
+                                    if (playing) "Pause" else "Play",
                                     tint = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(26.dp),
                                 )
@@ -592,7 +620,7 @@ private fun MiniPlayer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp)
-                            .background(Color.White.copy(alpha = 0.08f))
+                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
                     ) {
                         Box(
                             modifier = Modifier
@@ -629,19 +657,30 @@ private fun MiniPlayer(
                             .size(40.dp),
                     )
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(np.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                        Text(
+                            np.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             np.artist,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Crossfade(targetState = np.isPlaying, label = "miniPlay") { playing ->
-                        IconButton(onClick = { container.player.togglePlayPause() }) {
+                        IconButton(
+                            onClick = { container.player.togglePlayPause() },
+                            modifier = Modifier.semantics {
+                                stateDescription = if (playing) "Playing" else "Paused"
+                            },
+                        ) {
                             Icon(
                                 if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                "Play/pause",
+                                if (playing) "Pause" else "Play",
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                         }
@@ -690,6 +729,7 @@ private fun FloatingPillNav(
                 Box(
                     Modifier
                         .weight(1f)
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
                         .background(
                             if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
