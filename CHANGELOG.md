@@ -1,10 +1,43 @@
 # Changelog
 
-## 0.19.0
+## Unreleased
+
+- **Build, Release & Flavors**:
+  - Scoped `google-services` and `firebase-crashlytics` plugins and dependencies to `github` builds so `fdroid` builds stay pure FOSS, dropped Firebase Analytics, and updated the local fallback `versionName` to `0.19.0-beta.1` (`app/build.gradle.kts`, `CadenceApp`).
+  - Added `.sha256` checksum generation and upload alongside release APKs in `.github/workflows/release.yml`.
+- **Security & Network Hardening**:
+  - Hardened the `github` self-updater with app-private APK staging (`filesDir/updates`), signing certificate and package verification, trusted GitHub HTTPS redirect checks, and SemVer-aware tag comparison (`UpdateChecker`, `CadenceApp`).
+  - Blocked automatic `https://` to `http://` secondary URL failover unless `allowInsecureHttpFallback` is enabled (`ServerUrls`, `Prefs`).
+  - Hardened `TelegramStreamProxy` HTTP header bounds, exception handling, byte-range clamping, and socket lifecycle; replaced API 33 `InputStream.readNBytes` with API 26-safe `MetadataHttpClient.readBounded`.
+- **Sources, Sync & Room Database**:
+  - Propagated HTTP/JSON errors out of `EmbyLikeSource`, `PlexSource`, and `SubsonicSource`, improved artist metadata parsing, resolved `PlexSource.downloadUrl()` directly from track `Part` metadata, and pruned dead `search()` / server `scan()` stubs.
+  - Hardened `BaleSource` with on-demand `getFile` resolution (30-minute TTL cache), URL-encoded query parameters, same-origin redirect guards, and incremental append/merge sync without deleting tracks outside the 100-update `getUpdates` window.
+  - Fixed `TelegramManager` startup retries, error propagation, uncapped chat/audio pagination, bounded async queue handling, and `TelegramSource` cold-start readiness guards.
+  - Gated `LocalSource` `GENRE` queries on API 30+ and preserved `trackNumber`; added dual-URL failover, track relinking across `albumKey` moves, ReplayGain skip stamps, audio permission guards, `SyncWorker` retry/cancellation handling, and orphan `lyrics` / `track_art_override` / cover file cleanup.
+- **Playback, UI, Theme & Widgets**:
+  - Cleaned `FallbackDataSource`, made `StreamCache` clear/rebuild safe, opted into Media3 `@UnstableApi`, fixed playback retry loops, `onDestroy` state/art cleanup, ReplayGain + fade coordination, listen timer, startup queue handling, and `MainActivity` `MEDIA_PLAY_FROM_SEARCH` intent registration.
+  - Fixed WCAG `onPrimary` and light-mode skin accents, dark-mode `outline` / `outlineVariant` contrast, `Fraunces` optical size, system bars, scrimmed album art backdrop, `SeekBar` / pager / `mediaId` keys, and home screen widget layout, contrast, sizing, and lifecycle handling.
+
+## 0.19.0-beta.1
 
 - **"Nocturne" theme**: warm brass accent on aged paper (light) and
   charred walnut (dark), Fraunces serif display type, pill-shaped
   controls. The first brass-on-black look in the built-in set.
+
+## 0.18.0
+
+- **Downloads v2**:
+  - Persistent download queue backed by Room schema v18 (`MIGRATION_17_18` adds `totalBytes`, `enqueuedAt`, `priority`, `attempts`, `batchId`, and `nextAttemptAt` on `downloads`, plus `sizeBytes` on `tracks`).
+  - Single drain-loop `DownloadWorker` with queue reordering, pause/resume/cancel controls, per-row retry backoff (`15s` / `1m` / `5m`), per-source pacing (`1s` Telegram/Bale, `250ms` others), and byte-weighted progress scoped to the active batch.
+  - Foreground download progress notification (Pause/Resume and Cancel all actions) and completion summary notice linking directly to Downloads.
+  - Failure triage grouped by cause (`Connection problem`, `Sign-in expired`, `Server error`, `Track removed or moved`, `Not enough space`, `Download failed`) with one-action fixes per group, global download chip above the mini player, tappable per-track download badges across views, storage forecasts, and one-shot Wi-Fi/metered download prompts.
+- **Smart Playlists**:
+  - Five local rule-based presets capped at 100 tracks each: **Most played**, **Recently added**, **Recently played**, **Never played**, and **Offline ready**.
+- **Subsonic & Embedded Lyrics**:
+  - Subsonic / OpenSubsonic server lyrics (`getLyricsBySongId` synced and plain, plus legacy `getLyrics` fallback), requesting with raw remote song IDs and a one-shot repair pass.
+  - Local embedded lyrics parsing (`LyricsTagReader`) for MP3 ID3v2.3/v2.4 `USLT` (including UTF-16 descriptors), FLAC `VORBIS_COMMENT` `LYRICS=`, and MP4/M4A `©lyr` atoms.
+- **Playback & Home Polish**:
+  - Added an **End of track** sleep timer option, end-of-track listen gating, and tappable home download badges.
 
 ## 0.17.5
 

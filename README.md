@@ -6,8 +6,8 @@ A light, fast, native Android music player for your own library — freedom of s
 
 ## Features
 
-- **Multi-source streaming** — local files, Subsonic (Navidrome, Gonic, Airsonic…), Jellyfin, Emby, Plex, and Telegram
-     (**only telegram and subsonic are tested thus far**)
+- **Multi-source streaming** — local files, Subsonic (Navidrome, Gonic, Airsonic…), Jellyfin, Emby, Plex, Telegram, and Bale (`BaleSource` / `ServerType.BALE`, `bale.ai` bot & channel music; Bot API `getUpdates` only returns recent unconfirmed updates within a 100-update window, which Cadence appends incrementally on sync)
+  (**only Telegram and Subsonic are tested thus far**)
 - **Interactive source switcher** — Toggle local files and remote servers dynamically right under library tabs, with fast per-server offline filtering
 - **Three library modes** — local files only, remote servers only, or unified hybrid
 - **Unified library** — sync your songs under their album and artist, even if they're from multiple sources
@@ -15,36 +15,54 @@ A light, fast, native Android music player for your own library — freedom of s
 - **Downloaded tracks join the local set** — marked "Downloaded", included in local browsing, shuffle, and search
 - **Full queue control** — play next, add to queue, drag-reorder, repeat, shuffle
 - **Sound tuning** — ReplayGain normalization, 5-band equalizer + bass boost, gapless playback
-- **Rich metadata** — synced lyrics (LRCLIB), artist bios and images (Wikipedia), MusicBrainz-backed art
+- **Rich metadata** — synced lyrics (LRCLIB, Subsonic/OpenSubsonic servers, and embedded MP3/FLAC/MP4 tags), artist bios and images (Wikipedia), MusicBrainz-backed art
 - **Editable metadata** — change or add song, album, or artist metadata, from names to pictures
 - **Scrobbling** — ListenBrainz with offline queue
-- **Personal** — playlists with custom covers, themes, sleep timer, widget, Android Auto
+- **Personal** — playlists with custom covers, smart playlists & mixes, themes, sleep timer, widgets, Android Auto
 
 ## Quick Start
 
-1. Grab the latest `cadence-<version>-release.apk` from the [releases page](https://github.com/MDaV05/cadence/releases) and install it.
+1. Grab the latest `cadence-<version>-release.apk` (and optional `.sha256` checksum) from the [releases page](https://github.com/MDaV05/cadence/releases) and install it.
 2. Open the app:
    - **Local music** — grant audio access in Library and you're done.
-   - **Server music** — Settings → Servers → add your Subsonic, Jellyfin, Emby, Plex, or Telegram account → Save & sync.
-3. Pick a library mode in Settings → Servers (Local / Server / Local + server).
+   - **Server music** — Settings → Server → `+ Add server` → choose Subsonic, Jellyfin, Emby, Plex, Telegram, or Bale → `Save & sync` (or `Save & test` / Plex link).
+3. Pick a library mode in Settings → Server (`Local files only` / `Server (API) only` / `Local + server`).
 
 ## Build From Source
 
-Requirements: JDK 17, Android SDK (compileSdk 36, minSdk 26).
+Requirements: JDK 17, Android SDK (`compileSdk 36`, `minSdk 26`).
+
+Cadence defines two `distribution` product flavors:
+- **`github`** — includes the in-app GitHub release self-updater (`BuildConfig.ENABLE_UPDATER = true`, `app/src/github/AndroidManifest.xml`) and Firebase Crashlytics (`google-services` + `firebase-crashlytics` plugins).
+- **`fdroid`** — omits both the self-updater (`BuildConfig.ENABLE_UPDATER = false`) and Firebase/Google Services for pure FOSS builds.
 
 ```bash
 git clone https://github.com/MDaV05/cadence.git
 cd cadence
-./gradlew assembleDebug
-# APK lands in app/build/outputs/apk/debug/
+chmod +x gradlew
+
+# GitHub flavor (self-updater + Crashlytics)
+./gradlew assembleGithubDebug
+# APK lands in app/build/outputs/apk/github/debug/app-github-debug.apk
+
+# F-Droid flavor (pure FOSS, no self-updater or Crashlytics)
+./gradlew assembleFdroidDebug
+# APK lands in app/build/outputs/apk/fdroid/debug/app-fdroid-debug.apk
 ```
 
-Tests: `./gradlew :app:testDebugUnitTest`
+Running `./gradlew assembleDebug` builds both debug flavors into `app/build/outputs/apk/{github,fdroid}/debug/`.
+
+Tests (specify the flavor explicitly; `:app:testDebugUnitTest` is ambiguous across flavors):
+
+```bash
+./gradlew :app:testGithubDebugUnitTest
+./gradlew :app:testFdroidDebugUnitTest
+```
 
 ## Contributing
 
 If you think a feature is needed, get to work! 
-1. Issues and pull requests are welcome — [issue tracker](https://github.com/MDaV05/cadence/issues/new). Lowercase conventional messages (`feat:`, `fix:`, `ui:`, `data:`, `chore:`), matching existing history. By contributing, you agree your work lands under the project's license below.
+1. Issues and pull requests are welcome — [issue tracker](https://github.com/MDaV05/cadence/issues/new). Lowercase conventional messages (`feat:`, `fix:`, `ui:`, `data:`, `sec:`, `build:`, `docs:`, `chore:`), matching existing history. By contributing, you agree your work lands under the project's license below.
 2. Create your own fork and change the app to your liking!
    
 ## License
