@@ -266,6 +266,241 @@ class LibrarySyncTest {
         }
 
     @Test
+    fun `listAlbumsWithFailover blocks https to http downgrade unless allowInsecureHttpFallback is true`() =
+        kotlinx.coroutines.runBlocking {
+            val baseEntry = com.cadence.music.data.prefs.ServerEntry(
+                id = "j1",
+                type = com.cadence.music.data.prefs.ServerType.JELLYFIN,
+                url = "https://wan.example.com",
+                user = "u",
+                secondaryUrl = "http://lan.local",
+                allowInsecureHttpFallback = false,
+            )
+            var secondaryHit = false
+            var adopted: String? = null
+            val thrown = runCatching {
+                listAlbumsWithFailover(
+                    entry = baseEntry,
+                    activeUrl = baseEntry.url,
+                    sourceFor = { e ->
+                        if (e.url == "http://lan.local") secondaryHit = true
+                        fakeSource(onAlbums = { throw java.io.IOException("wan down") })
+                    },
+                    onAdopted = { adopted = it },
+                )
+            }.exceptionOrNull()
+            assertTrue(thrown is java.io.IOException)
+            assertFalse(secondaryHit)
+            org.junit.Assert.assertNull(adopted)
+
+            val expectedAlbum = com.cadence.music.data.source.Album("jelly:a1", "jellyfin", "Alb", "Art", 2024)
+            val (_, albums) = listAlbumsWithFailover(
+                entry = baseEntry.copy(allowInsecureHttpFallback = true),
+                activeUrl = baseEntry.url,
+                sourceFor = { e ->
+                    if (e.url == "https://wan.example.com") {
+                        fakeSource(onAlbums = { throw java.io.IOException("wan down") })
+                    } else {
+                        fakeSource(onAlbums = { listOf(expectedAlbum) })
+                    }
+                },
+                onAdopted = { adopted = it },
+            )
+            org.junit.Assert.assertEquals(listOf(expectedAlbum), albums)
+            org.junit.Assert.assertEquals("http://lan.local", adopted)
+        }
+
+    @Test
+    fun `streamUrlWithFailover blocks https to http unless allowInsecureHttpFallback is true`() =
+        kotlinx.coroutines.runBlocking {
+            val track = com.cadence.music.data.source.Track("j1:t1", "jellyfin", "Song", "Art", "Alb", "j1:a1", 1000, null)
+            val baseEntry = com.cadence.music.data.prefs.ServerEntry(
+                id = "j1",
+                type = com.cadence.music.data.prefs.ServerType.JELLYFIN,
+                url = "https://wan.example.com",
+                user = "u",
+                secondaryUrl = "http://lan.local",
+                allowInsecureHttpFallback = false,
+            )
+            fun streamSource(urlToReturn: String?) = object : com.cadence.music.data.source.MusicSource {
+                override val id = "jellyfin"
+                override suspend fun streamUrl(track: com.cadence.music.data.source.Track): String? = urlToReturn
+            }
+
+            var secondaryHit = false
+            var adopted: String? = null
+            val blocked = streamUrlWithFailover(
+                entry = baseEntry,
+                activeUrl = baseEntry.url,
+                track = track,
+                remote = "t1",
+                sourceFor = { e ->
+                    if (e.url == "http://lan.local") secondaryHit = true
+                    streamSource(null)
+                },
+                onAdopted = { adopted = it },
+            )
+            org.junit.Assert.assertNull(blocked)
+            assertFalse(secondaryHit)
+            org.junit.Assert.assertNull(adopted)
+
+            val allowed = streamUrlWithFailover(
+                entry = baseEntry.copy(allowInsecureHttpFallback = true),
+                activeUrl = baseEntry.url,
+                track = track,
+                remote = "t1",
+                sourceFor = { e ->
+                    if (e.url == "https://wan.example.com") streamSource(null)
+                    else streamSource("http://lan.local/stream/t1")
+                },
+                onAdopted = { adopted = it },
+            )
+            org.junit.Assert.assertEquals("http://lan.local/stream/t1", allowed)
+            org.junit.Assert.assertEquals("http://lan.local", adopted)
+        }
+
+    @Test
+    fun `downloadUrlWithFailover blocks https to http unless allowInsecureHttpFallback is true`() =
+        kotlinx.coroutines.runBlocking {
+            val baseEntry = com.cadence.music.data.prefs.ServerEntry(
+                id = "j1",
+                type = com.cadence.music.data.prefs.ServerType.JELLYFIN,
+                url = "https://wan.example.com",
+                user = "u",
+                secondaryUrl = "http://lan.local",
+                allowInsecureHttpFallback = false,
+            )
+            fun dlSource(fail: Boolean, url: String = "") = object : com.cadence.music.data.source.MusicSource {
+                override val id = "jellyfin"
+                override suspend fun streamUrl(track: com.cadence.music.data.source.Track): String? = null
+                override suspend fun downloadUrl(songId: String, format: String, bitrate: Int): String? {
+                    if (fail) throw java.io.IOException("wan unreachable")
+                    return url
+                }
+            }
+
+            var secondaryHit = false
+            var adopted: String? = null
+            val thrown = runCatching {
+                downloadUrlWithFailover(
+                    entry = baseEntry,
+                    activeUrl = baseEntry.url,
+                    remote = "t1",
+                    format = "raw",
+                    bitrate = 0,
+                    sourceFor = { e ->
+                        if (e.url == "http://lan.local") secondaryHit = true
+                        dlSource(fail = true)
+                    },
+                    onAdopted = { adopted = it },
+                )
+            }.exceptionOrNull()
+            assertTrue(thrown is java.io.IOException)
+            assertFalse(secondaryHit)
+            org.junit.Assert.assertNull(adopted)
+
+            val allowed = downloadUrlWithFailover(
+                entry = baseEntry.copy(allowInsecureHttpFallback = true),
+                activeUrl = baseEntry.url,
+                remote = "t1",
+                format = "raw",
+                bitrate = 0,
+                sourceFor = { e ->
+                    if (e.url == "https://wan.example.com") dlSource(fail = true)
+                    else dlSource(fail = false, url = "http://lan.local/dl/t1")
+                },
+                onAdopted = { adopted = it },
+            )
+            org.junit.Assert.assertEquals("http://lan.local/dl/t1", allowed)
+            org.junit.Assert.assertEquals("http://lan.local", adopted)
+        }
+
+    @Test
+    fun `pingWithFailover blocks https to http unless allowInsecureHttpFallback is true`() =
+        kotlinx.coroutines.runBlocking {
+            val baseEntry = com.cadence.music.data.prefs.ServerEntry(
+                id = "j1",
+                type = com.cadence.music.data.prefs.ServerType.JELLYFIN,
+                url = "https://wan.example.com",
+                user = "u",
+                secondaryUrl = "http://lan.local",
+                allowInsecureHttpFallback = false,
+            )
+            fun pingSource(ok: Boolean) = object : com.cadence.music.data.source.MusicSource {
+                override val id = "jellyfin"
+                override suspend fun streamUrl(track: com.cadence.music.data.source.Track): String? = null
+                override suspend fun ping(): Boolean = ok
+            }
+
+            var secondaryHit = false
+            var adopted: String? = null
+            val blocked = pingWithFailover(
+                entry = baseEntry,
+                sourceFor = { e ->
+                    if (e.url == "http://lan.local") secondaryHit = true
+                    pingSource(false)
+                },
+                onAdopted = { adopted = it },
+            )
+            assertFalse(blocked)
+            assertFalse(secondaryHit)
+            org.junit.Assert.assertNull(adopted)
+
+            val allowed = pingWithFailover(
+                entry = baseEntry.copy(allowInsecureHttpFallback = true),
+                sourceFor = { e ->
+                    if (e.url == "https://wan.example.com") pingSource(false)
+                    else pingSource(true)
+                },
+                onAdopted = { adopted = it },
+            )
+            assertTrue(allowed)
+            org.junit.Assert.assertEquals("http://lan.local", adopted)
+        }
+
+    @Test
+    fun `repairRunningDownloads deletes orphaned RUNNING rows without track and requeues inactive rows`() =
+        kotlinx.coroutines.runBlocking {
+            val liveTrack = com.cadence.music.data.db.TrackEntity(
+                id = 10L, sourceId = "subsonic", serverId = "s1:live", title = "Live",
+                path = null, durationMs = 1000L, trackNumber = 1,
+            )
+            val activeTrack = com.cadence.music.data.db.TrackEntity(
+                id = 20L, sourceId = "subsonic", serverId = "s1:active", title = "Active",
+                path = null, durationMs = 1000L, trackNumber = 2,
+            )
+            val orphanRow = com.cadence.music.data.db.DownloadEntity(
+                trackServerId = "s1:deleted", sourceId = "subsonic",
+                status = com.cadence.music.data.downloads.DownloadStatus.RUNNING,
+            )
+            val interruptedRow = com.cadence.music.data.db.DownloadEntity(
+                trackServerId = "s1:live", sourceId = "subsonic",
+                status = com.cadence.music.data.downloads.DownloadStatus.RUNNING,
+            )
+            val activeRow = com.cadence.music.data.db.DownloadEntity(
+                trackServerId = "s1:active", sourceId = "subsonic",
+                status = com.cadence.music.data.downloads.DownloadStatus.RUNNING,
+            )
+
+            val deletedOrphans = mutableListOf<String>()
+            val requeued = mutableListOf<String>()
+            val repaired = repairRunningDownloads(
+                running = listOf(orphanRow, interruptedRow, activeRow),
+                tracksByKey = mapOf(
+                    "subsonic:s1:live" to liveTrack,
+                    "subsonic:s1:active" to activeTrack,
+                ),
+                isActive = { id -> id == activeTrack.id },
+                onOrphan = { deletedOrphans += it.trackServerId },
+                onRequeue = { requeued += it.trackServerId },
+            )
+
+            org.junit.Assert.assertEquals(2, repaired)
+            org.junit.Assert.assertEquals(listOf("s1:deleted"), deletedOrphans)
+            org.junit.Assert.assertEquals(listOf("s1:live"), requeued)
+        }
+
+    @Test
     fun `syncAlbumsWithRetry retries failedKeys once and reports persistent failures`() =
         kotlinx.coroutines.runBlocking {
             val a1 = com.cadence.music.data.source.Album("jelly:1", "jellyfin", "One", "Art", 2024)

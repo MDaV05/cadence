@@ -48,10 +48,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -117,6 +120,13 @@ sealed interface SyncState {
     data class Failed(val message: String) : SyncState
 }
 
+data class LibraryFilterState(
+    val mode: LibraryMode,
+    val activePrefixes: Set<String>,
+    val activeSources: Set<String>,
+    val offlineServerIds: Set<String>,
+)
+
 /** Thrown when a MediaStore write/delete needs the user's consent (Android 10+). */
 class WriteConsentRequired(val intentSender: IntentSender) : Exception()
 
@@ -153,6 +163,39 @@ class LibraryRepository(
         }
     }
 
+    private data class ServersSnapshot(
+        val rawJson: String?,
+        val entries: List<ServerEntry>,
+        val byId: Map<String, ServerEntry>,
+    )
+
+    private val appPrefs by lazy {
+        context.getSharedPreferences("cadence", android.content.Context.MODE_PRIVATE)
+    }
+
+    @Volatile
+    private var serversCache: ServersSnapshot? = null
+
+    private fun serversSnapshot(): ServersSnapshot {
+        val raw = runCatching { appPrefs.getString("servers_json", null) }.getOrNull()
+        val cached = serversCache
+        if (cached != null) {
+            if (raw != null && cached.rawJson == raw) return cached
+            if (raw == null && cached.rawJson == null && runCatching { !appPrefs.contains("server_url") }.getOrDefault(true)) {
+                return cached
+            }
+        }
+        val list = prefs.servers
+        val postRaw = runCatching { appPrefs.getString("servers_json", null) }.getOrNull()
+        val fresh = ServersSnapshot(
+            rawJson = postRaw,
+            entries = list,
+            byId = list.associateBy { it.id },
+        )
+        serversCache = fresh
+        return fresh
+    }
+
     fun activeUrlFor(entry: ServerEntry): String {
         if (entry.secondaryUrl.isNullOrBlank()) return entry.url
         return activeUrls[entry.id] ?: entry.url
@@ -160,19 +203,23 @@ class LibraryRepository(
 
     fun markActiveUrl(entryId: String, url: String) {
         // Never adopt a new active URL that silently downgrades an active https
-        // connection to cleartext (R3-06); the failed-over stream still works.
-        val current = prefs.entry(entryId)?.let { activeUrlFor(it) }
-        if (!com.cadence.music.data.prefs.canAdoptActiveUrl(current, url)) return
+        // connection to cleartext unless the entry opts into allowInsecureHttpFallback.
+        val entry = serversSnapshot().byId[entryId]
+        val current = entry?.let { activeUrlFor(it) }
+        if (!com.cadence.music.data.prefs.canUseFallbackUrl(current, url, entry?.allowInsecureHttpFallback ?: false)) {
+            return
+        }
         activeUrls[entryId] = url
     }
 
     fun switchActiveUrl(entryId: String): String? {
-        val entry = prefs.entry(entryId) ?: return null
-        val sec = entry.secondaryUrl ?: return null
+        val entry = serversSnapshot().byId[entryId] ?: return null
+        val sec = entry.secondaryUrl?.takeIf { it.isNotBlank() } ?: return null
         val current = activeUrls[entry.id] ?: entry.url
         val next = if (current == entry.url) sec else entry.url
-        // R3-06 symmetry: a switch must never downgrade an active https URL to cleartext.
-        if (!com.cadence.music.data.prefs.canAdoptActiveUrl(current, next)) return null
+        if (!com.cadence.music.data.prefs.canUseFallbackUrl(current, next, entry.allowInsecureHttpFallback)) {
+            return null
+        }
         activeUrls[entry.id] = next
         return next
     }
@@ -183,11 +230,8 @@ class LibraryRepository(
         return switchActiveUrl(entry.id)
     }
 
-    fun effectiveEntry(entry: ServerEntry): ServerEntry {
-        if (entry.secondaryUrl.isNullOrBlank()) return entry
-        val active = activeUrlFor(entry)
-        return if (active == entry.url) entry else entry.copy(url = active)
-    }
+    fun effectiveEntry(entry: ServerEntry): ServerEntry =
+        effectiveServerEntry(entry, activeUrlFor(entry))
 
     /** Builds a source for exactly [entry].url. Failover callers pass the URL explicitly. */
     private fun sourceFor(entry: ServerEntry): com.cadence.music.data.source.MusicSource =
@@ -205,43 +249,34 @@ class LibraryRepository(
     /** Entry id is the segment before the FIRST ':'; null when absent or unknown. */
     fun entryForServerId(serverId: String): ServerEntry? {
         val id = entryIdOf(serverId) ?: return null
-        return prefs.entry(id)
+        return serversSnapshot().byId[id]
     }
 
     /** Fresh authenticated stream URL for any namespaced in-memory Track. */
     suspend fun streamUrlFor(track: Track): String? {
         track.localPath?.let { return it }
         val entry = entryForServerId(track.key) ?: return null
-        val remote = remoteKey(track.key, entry)
-        val s = activeSourceFor(entry)
-        val url = runCatching { s.streamUrl(track.copy(key = remote)) }.getOrNull()
-        if (url != null) return url
-
-        // If primary attempt failed (e.g. Plex metadata lookup failed), try secondary if available
-        if (!entry.secondaryUrl.isNullOrBlank()) {
-            val altUrl = switchActiveUrl(entry.id) ?: return null
-            val altSource = sourceFor(entry.copy(url = altUrl))
-            return runCatching { altSource.streamUrl(track.copy(key = remote)) }.getOrNull()
-        }
-        return null
+        return streamUrlWithFailover(
+            entry = entry,
+            activeUrl = activeUrlFor(entry),
+            track = track,
+            remote = remoteKey(track.key, entry),
+            sourceFor = ::sourceFor,
+            onAdopted = { altUrl -> markActiveUrl(entry.id, altUrl) },
+        )
     }
 
     suspend fun downloadUrlFor(serverId: String, format: String, bitrate: Int): String? {
         val entry = entryForServerId(serverId) ?: return null
-        val remote = remoteKey(serverId, entry)
-        val s = activeSourceFor(entry)
-        return try {
-            s.downloadUrl(remote, format, bitrate)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: java.io.IOException) {
-            if (!entry.secondaryUrl.isNullOrBlank()) {
-                val altUrl = switchActiveUrl(entry.id) ?: throw e
-                sourceFor(entry.copy(url = altUrl)).downloadUrl(remote, format, bitrate)
-            } else {
-                throw e
-            }
-        }
+        return downloadUrlWithFailover(
+            entry = entry,
+            activeUrl = activeUrlFor(entry),
+            remote = remoteKey(serverId, entry),
+            format = format,
+            bitrate = bitrate,
+            sourceFor = ::sourceFor,
+            onAdopted = { altUrl -> markActiveUrl(entry.id, altUrl) },
+        )
     }
 
     suspend fun coverArtFor(albumKey: String): String? {
@@ -276,19 +311,12 @@ class LibraryRepository(
         }.getOrNull()
     }
 
-    suspend fun pingEntry(entry: ServerEntry): Boolean {
-        if (runCatching { sourceFor(entry.copy(url = entry.url)).ping() }.getOrDefault(false)) {
-            markActiveUrl(entry.id, entry.url)
-            return true
-        }
-        if (!entry.secondaryUrl.isNullOrBlank()) {
-            if (runCatching { sourceFor(entry.copy(url = entry.secondaryUrl)).ping() }.getOrDefault(false)) {
-                markActiveUrl(entry.id, entry.secondaryUrl)
-                return true
-            }
-        }
-        return false
-    }
+    suspend fun pingEntry(entry: ServerEntry): Boolean =
+        pingWithFailover(
+            entry = entry,
+            sourceFor = ::sourceFor,
+            onAdopted = { altUrl -> markActiveUrl(entry.id, altUrl) },
+        )
 
     /**
      * Active-entry filter for SQL builders: empty when nothing is disabled
@@ -299,16 +327,38 @@ class LibraryRepository(
         if (list.any { !it.active }) list.filter { it.active }.map { it.id }.toSet() + "local"
         else emptySet()
 
-    private fun activePrefixesSnapshot(): Set<String> = activePrefixesFor(prefs.servers)
+    private fun activePrefixesSnapshot(): Set<String> = activePrefixesFor(serversSnapshot().entries)
 
     private fun observeActivePrefixes(): Flow<Set<String>> =
         prefs.observeServers().map { activePrefixesFor(it) }
 
-    data class LibraryFilterState(
-        val mode: LibraryMode,
-        val activePrefixes: Set<String>,
-        val activeSources: Set<String>,
-        val offlineServerIds: Set<String>,
+    private fun buildFilterState(
+        mode: LibraryMode,
+        offlineOnly: Boolean,
+        servers: List<ServerEntry>,
+        libActiveSources: Set<String>,
+        offlineServerIds: Set<String>,
+    ): LibraryFilterState {
+        val allSources = setOf("local") + servers.map { it.id }
+        val activeSources = if (libActiveSources.isEmpty()) {
+            if (offlineServerIds.isNotEmpty()) allSources else emptySet()
+        } else {
+            libActiveSources
+        }
+        return LibraryFilterState(
+            mode = effectiveMode(mode, offlineOnly),
+            activePrefixes = activePrefixesFor(servers),
+            activeSources = activeSources,
+            offlineServerIds = offlineServerIds,
+        )
+    }
+
+    private fun filterSnapshot(): LibraryFilterState = buildFilterState(
+        mode = prefs.mode,
+        offlineOnly = prefs.offlineOnly,
+        servers = serversSnapshot().entries,
+        libActiveSources = prefs.libraryActiveSources,
+        offlineServerIds = prefs.serverOfflineOnlyIds,
     )
 
     private fun observeFilterState(): Flow<LibraryFilterState> =
@@ -319,18 +369,7 @@ class LibraryRepository(
             prefs.observeLibraryActiveSources(),
             prefs.observeServerOfflineOnlyIds(),
         ) { mode, offlineOnly, servers, libActiveSources, offlineServerIds ->
-            val allSources = setOf("local") + servers.map { it.id }
-            val activeSources = if (libActiveSources.isEmpty()) {
-                if (offlineServerIds.isNotEmpty()) allSources else emptySet()
-            } else {
-                libActiveSources
-            }
-            LibraryFilterState(
-                mode = effectiveMode(mode, offlineOnly),
-                activePrefixes = activePrefixesFor(servers),
-                activeSources = activeSources,
-                offlineServerIds = offlineServerIds,
-            )
+            buildFilterState(mode, offlineOnly, servers, libActiveSources, offlineServerIds)
         }
 
     private fun observeModeAndActive(): Flow<Pair<LibraryMode, Set<String>>> =
@@ -339,14 +378,8 @@ class LibraryRepository(
     // Full-list read kept ONLY for one-shot shuffle-all (Home + Library FAB).
     // All scrolling UI must use tracksPaged()/searchPaged().
     fun tracks(): Flow<List<TrackEntity>> =
-        combine(db.trackDao().observeAll(), observeFilterState()) { list, filter ->
-            val filtered = list.filter {
-                isIncluded(it.sourceId, it.path, filter.mode) &&
-                (filter.activePrefixes.isEmpty() || isEntryActive(it.sourceId, it.serverId, filter.activePrefixes)) &&
-                isSourceFilterMatched(it.sourceId, it.serverId, it.path, filter.activeSources, filter.offlineServerIds)
-            }
-            mergeTrackList(filtered)
-        }
+        combine(db.trackDao().observeAll(), observeFilterState(), ::filterAndMergeTracks)
+            .flowOn(Dispatchers.Default)
 
     // Paged reads for big libraries; pageSize 50 ≈ 3 screens, maxSize 300 bounds memory,
     // no placeholders (counts shift during sync anyway).
@@ -470,41 +503,72 @@ class LibraryRepository(
             }
         }
 
-    suspend fun tracksByArtist(name: String): List<TrackEntity> {
-        val list = db.trackDao().byArtist(name)
-        val mode = effectiveMode(prefs.mode, prefs.offlineOnly)
-        val active = activePrefixesSnapshot()
-        val libActive = prefs.libraryActiveSources
-        val servers = prefs.servers
-        val allSources = setOf("local") + servers.map { it.id }
-        val activeSources = if (libActive.isEmpty()) (if (prefs.serverOfflineOnlyIds.isNotEmpty()) allSources else emptySet()) else libActive
-        val offlineServerIds = prefs.serverOfflineOnlyIds
-        val filtered = list.filter {
-            isIncluded(it.sourceId, it.path, mode) &&
-            (active.isEmpty() || isEntryActive(it.sourceId, it.serverId, active)) &&
-            isSourceFilterMatched(it.sourceId, it.serverId, it.path, activeSources, offlineServerIds)
-        }
-        return mergeTrackList(filtered)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun observeHomeShelf(
+        predicateSql: String?,
+        orderBySql: String,
+        limit: Int,
+    ): Flow<List<TrackEntity>> {
+        if (limit <= 0) return flowOf(emptyList())
+        val fetchLimit = (limit.toLong() * 3L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return observeFilterState()
+            .flatMapLatest { filter ->
+                db.trackDao().observeTracksFor(
+                    homeTracksQuery(
+                        predicateSql = predicateSql,
+                        orderBySql = orderBySql,
+                        limit = fetchLimit,
+                        sources = sourcesFor(filter.mode),
+                        includeDownloaded = filter.mode == LibraryMode.LOCAL_ONLY,
+                        activePrefixes = filter.activePrefixes,
+                        activeSources = filter.activeSources,
+                        offlineServerIds = filter.offlineServerIds,
+                    )
+                )
+            }
+            .map { rows -> mergeTrackList(rows).take(limit) }
+            .flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
     }
 
-    suspend fun tracksByAlbumNorm(norm: String): List<TrackEntity> {
-        val list = db.trackDao().byAlbumNorm(norm)
-        val mode = effectiveMode(prefs.mode, prefs.offlineOnly)
-        val active = activePrefixesSnapshot()
-        val libActive = prefs.libraryActiveSources
-        val servers = prefs.servers
-        val allSources = setOf("local") + servers.map { it.id }
-        val activeSources = if (libActive.isEmpty()) (if (prefs.serverOfflineOnlyIds.isNotEmpty()) allSources else emptySet()) else libActive
-        val offlineServerIds = prefs.serverOfflineOnlyIds
-        val filtered = list.filter {
-            isIncluded(it.sourceId, it.path, mode) &&
-            (active.isEmpty() || isEntryActive(it.sourceId, it.serverId, active)) &&
-            isSourceFilterMatched(it.sourceId, it.serverId, it.path, activeSources, offlineServerIds)
-        }
-        return mergeTrackList(filtered).sortedWith(
-            compareBy<TrackEntity> { if (it.trackNumber > 0) it.trackNumber else Int.MAX_VALUE }
-                .thenBy { it.title.lowercase() }
-        )
+    fun observeRecentlyPlayed(limit: Int = 10): Flow<List<TrackEntity>> =
+        observeHomeShelf("lastPlayed IS NOT NULL", "lastPlayed DESC", limit)
+
+    fun observeMostPlayed(limit: Int = 10): Flow<List<TrackEntity>> =
+        observeHomeShelf("playCount > 0", "playCount DESC, lastPlayed DESC", limit)
+
+    fun observeRecentlyAdded(limit: Int = 10): Flow<List<TrackEntity>> =
+        observeHomeShelf(null, "id DESC", limit)
+
+    fun observeTracksByAlbumNorm(norm: String): Flow<List<TrackEntity>> =
+        combine(db.trackDao().observeByAlbumNorm(norm), observeFilterState()) { list, filter ->
+            sortAlbumTracks(filterAndMergeTracks(list, filter))
+        }.flowOn(Dispatchers.Default).distinctUntilChanged()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observeAlbumCoverTracks(): Flow<Map<String, TrackEntity>> =
+        observeFilterState()
+            .flatMapLatest { filter ->
+                db.trackDao().observeTracksFor(
+                    albumCoverTracksQuery(
+                        sources = sourcesFor(filter.mode),
+                        includeDownloaded = filter.mode == LibraryMode.LOCAL_ONLY,
+                        activePrefixes = filter.activePrefixes,
+                        activeSources = filter.activeSources,
+                        offlineServerIds = filter.offlineServerIds,
+                    )
+                )
+            }
+            .map { list -> list.associateBy { it.albumNorm } }
+            .flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
+
+    suspend fun tracksByArtist(name: String): List<TrackEntity> = withContext(Dispatchers.IO) {
+        filterAndMergeTracks(db.trackDao().byArtist(name), filterSnapshot())
+    }
+
+    suspend fun tracksByAlbumNorm(norm: String): List<TrackEntity> = withContext(Dispatchers.IO) {
+        sortAlbumTracks(filterAndMergeTracks(db.trackDao().byAlbumNorm(norm), filterSnapshot()))
     }
 
     /** Per-entry sync failures (entryId → message); cleared on success. */
@@ -540,7 +604,7 @@ class LibraryRepository(
                     failure = e.message ?: "Local scan failed"
                 }
             }
-            for (entry in prefs.servers.filter { it.active }) {
+            for (entry in serversSnapshot().entries.filter { it.active }) {
                 // One bad server must not abort the rest (same isolation as syncAll).
                 try {
                     tracksFetched += syncEntry(entry) { done, total ->
@@ -634,7 +698,7 @@ class LibraryRepository(
      * Unprefixed non-local rows (shouldn't exist post-v9) are left alone.
      */
     private suspend fun pruneUnknownEntries() {
-        val known = prefs.servers.map { it.id }.toSet() + "local"
+        val known = serversSnapshot().entries.map { it.id }.toSet() + "local"
         fun unknown(serverId: String): Boolean {
             val prefix = entryIdOf(serverId) ?: return false
             return prefix != "local" && prefix !in known
@@ -782,7 +846,7 @@ class LibraryRepository(
      * and ticks after every album.
      */
     private suspend fun syncEntry(entry: ServerEntry, onProgress: ((done: Int, total: Int) -> Unit)?): SyncResult {
-        if (prefs.servers.none { it.active }) return SyncResult(0, 0)
+        if (serversSnapshot().entries.none { it.active }) return SyncResult(0, 0)
         val sourceId = when (entry.type) {
             ServerType.SUBSONIC -> "subsonic"
             ServerType.JELLYFIN -> "jellyfin"
@@ -952,7 +1016,7 @@ class LibraryRepository(
 
     /** Server tracks in the visible library with no local copy yet. */
     suspend fun tracksForBulkDownload(): List<TrackEntity> {
-        if (prefs.mode == LibraryMode.LOCAL_ONLY || prefs.servers.none { it.active }) return emptyList()
+        if (prefs.mode == LibraryMode.LOCAL_ONLY || serversSnapshot().entries.none { it.active }) return emptyList()
         // activePrefixesSnapshot() over the FULL server list — the helper computes
         // "active + local" only when something is disabled; passing a pre-filtered
         // active list would silently disable the filter and include disabled servers.
@@ -1060,10 +1124,16 @@ class LibraryRepository(
      * partial file is preserved) and restart the drain unless the user paused.
      */
     suspend fun recoverDownloadQueue(): Int = withContext(Dispatchers.IO) {
+        val dir = java.io.File(context.filesDir, "downloads")
         var requeued = 0
         for (row in db.downloadDao().byStatus(DownloadStatus.RUNNING)) {
             val track = db.trackDao().byServerId(row.trackServerId)
-            if (track != null && com.cadence.music.data.downloads.DownloadWorker.isActive(track.id)) continue
+            if (track == null || track.sourceId != row.sourceId) {
+                deletePartialDownloadFiles(dir, row.sourceId, row.trackServerId)
+                db.downloadDao().delete(row.trackServerId, row.sourceId)
+                continue
+            }
+            if (com.cadence.music.data.downloads.DownloadWorker.isActive(track.id)) continue
             db.downloadDao().update(
                 row.trackServerId,
                 row.sourceId,
@@ -1132,20 +1202,26 @@ class LibraryRepository(
         val done = db.downloadDao().byStatus(DownloadStatus.DONE)
         val running = db.downloadDao().byStatus(DownloadStatus.RUNNING)
 
-        for (row in running) {
-            val track = allTracks["${row.sourceId}:${row.trackServerId}"]
-            if (track == null || com.cadence.music.data.downloads.DownloadWorker.isActive(track.id)) continue
-            // An interrupted row keeps its resumable partial; the queue picks it
-            // up again instead of forcing the user to find and retry it manually.
-            db.downloadDao().upsert(
-                row.copy(
-                    status = DownloadStatus.QUEUED,
-                    updatedAt = System.currentTimeMillis(),
-                    errorText = null,
+        repaired += repairRunningDownloads(
+            running = running,
+            tracksByKey = allTracks,
+            isActive = { com.cadence.music.data.downloads.DownloadWorker.isActive(it) },
+            onOrphan = { row ->
+                deletePartialDownloadFiles(dir, row.sourceId, row.trackServerId)
+                db.downloadDao().delete(row.trackServerId, row.sourceId)
+            },
+            onRequeue = { row ->
+                // An interrupted row keeps its resumable partial; the queue picks it
+                // up again instead of forcing the user to find and retry it manually.
+                db.downloadDao().upsert(
+                    row.copy(
+                        status = DownloadStatus.QUEUED,
+                        updatedAt = System.currentTimeMillis(),
+                        errorText = null,
+                    )
                 )
-            )
-            repaired++
-        }
+            },
+        )
 
         for (row in done) {
             val track = allTracks["${row.sourceId}:${row.trackServerId}"]
@@ -1689,25 +1765,213 @@ internal fun isTransientSyncError(t: Throwable): Boolean = when (t) {
 
 internal fun shouldPruneDeletedAlbums(sourceId: String): Boolean = sourceId != "bale"
 
+internal fun filterAndMergeTracks(
+    list: List<TrackEntity>,
+    filter: LibraryFilterState,
+): List<TrackEntity> {
+    val filtered = list.filter {
+        isIncluded(it.sourceId, it.path, filter.mode) &&
+            (filter.activePrefixes.isEmpty() || isEntryActive(it.sourceId, it.serverId, filter.activePrefixes)) &&
+            isSourceFilterMatched(it.sourceId, it.serverId, it.path, filter.activeSources, filter.offlineServerIds)
+    }
+    return mergeTrackList(filtered)
+}
+
+internal fun sortAlbumTracks(list: List<TrackEntity>): List<TrackEntity> =
+    list.sortedWith(
+        compareBy<TrackEntity> { if (it.trackNumber > 0) it.trackNumber else Int.MAX_VALUE }
+            .thenBy { it.title.lowercase() }
+    )
+
+private fun buildTrackWhereParts(
+    sources: Set<String>?,
+    includeDownloaded: Boolean,
+    activePrefixes: Set<String>,
+    activeSources: Set<String>,
+    offlineServerIds: Set<String>,
+): Pair<List<String>, MutableList<Any>> {
+    val clauses = mutableListOf<String>()
+    val args = mutableListOf<Any>()
+    if (sources != null) {
+        val sorted = sources.sorted()
+        val placeholders = sorted.joinToString(", ") { "?" }
+        val downloaded = if (includeDownloaded) " OR (sourceId != 'local' AND path LIKE 'file:%')" else ""
+        clauses += "(sourceId IN ($placeholders)$downloaded)"
+        args.addAll(sorted)
+    }
+    if (activePrefixes.isNotEmpty()) {
+        val sorted = activePrefixes.sorted()
+        clauses += "(" + sorted.joinToString(" OR ") { "serverId LIKE ?" } + ")"
+        sorted.forEach { args += "$it:%" }
+    }
+    val (sourceSql, sourceArgs) = TrackQueries.activeSourceFilter(activeSources, offlineServerIds)
+    if (sourceSql.isNotEmpty()) {
+        clauses += sourceSql.removePrefix(" AND ")
+        args.addAll(sourceArgs)
+    }
+    return clauses to args
+}
+
+internal fun homeTracksQuery(
+    predicateSql: String?,
+    orderBySql: String,
+    limit: Int,
+    sources: Set<String>? = null,
+    includeDownloaded: Boolean = false,
+    activePrefixes: Set<String> = emptySet(),
+    activeSources: Set<String> = emptySet(),
+    offlineServerIds: Set<String> = emptySet(),
+): androidx.sqlite.db.SupportSQLiteQuery {
+    val (filterClauses, args) = buildTrackWhereParts(
+        sources, includeDownloaded, activePrefixes, activeSources, offlineServerIds,
+    )
+    val clauses = buildList {
+        if (!predicateSql.isNullOrBlank()) add("($predicateSql)")
+        addAll(filterClauses)
+    }
+    val where = if (clauses.isEmpty()) "" else " WHERE " + clauses.joinToString(" AND ")
+    args += limit
+    return androidx.sqlite.db.SimpleSQLiteQuery(
+        "SELECT * FROM tracks$where ORDER BY $orderBySql LIMIT ?",
+        args.toTypedArray(),
+    )
+}
+
+internal fun albumCoverTracksQuery(
+    sources: Set<String>? = null,
+    includeDownloaded: Boolean = false,
+    activePrefixes: Set<String> = emptySet(),
+    activeSources: Set<String> = emptySet(),
+    offlineServerIds: Set<String> = emptySet(),
+): androidx.sqlite.db.SupportSQLiteQuery {
+    val (filterClauses, args) = buildTrackWhereParts(
+        sources, includeDownloaded, activePrefixes, activeSources, offlineServerIds,
+    )
+    val clauses = listOf("albumName != ''", "albumNorm != ''") + filterClauses
+    val where = " WHERE " + clauses.joinToString(" AND ")
+    val sql = "SELECT * FROM tracks WHERE id IN (" +
+        "SELECT id FROM (SELECT id, MIN(${TrackQueries.PRIORITY_SQL}) FROM tracks$where GROUP BY albumNorm)" +
+        ")"
+    return androidx.sqlite.db.SimpleSQLiteQuery(sql, args.toTypedArray())
+}
+
+internal suspend fun repairRunningDownloads(
+    running: List<DownloadEntity>,
+    tracksByKey: Map<String, TrackEntity>,
+    isActive: (Long) -> Boolean,
+    onOrphan: suspend (DownloadEntity) -> Unit,
+    onRequeue: suspend (DownloadEntity) -> Unit,
+): Int {
+    var repaired = 0
+    for (row in running) {
+        val track = tracksByKey["${row.sourceId}:${row.trackServerId}"]
+        if (track == null) {
+            onOrphan(row)
+            repaired++
+            continue
+        }
+        if (isActive(track.id)) continue
+        onRequeue(row)
+        repaired++
+    }
+    return repaired
+}
+
+private fun effectiveServerEntry(entry: ServerEntry, activeUrl: String): ServerEntry =
+    if (entry.secondaryUrl.isNullOrBlank() || activeUrl == entry.url) entry else entry.copy(url = activeUrl)
+
+private fun allowedFallbackUrl(entry: ServerEntry, currentUrl: String): String? {
+    val sec = entry.secondaryUrl?.takeIf { it.isNotBlank() } ?: return null
+    val altUrl = if (currentUrl == entry.url) sec else entry.url
+    return altUrl.takeIf {
+        com.cadence.music.data.prefs.canUseFallbackUrl(currentUrl, it, entry.allowInsecureHttpFallback)
+    }
+}
+
+private inline fun <T> runNonCancelCatching(fallback: T, block: () -> T): T = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    fallback
+}
+
 internal suspend fun listAlbumsWithFailover(
     entry: ServerEntry,
     activeUrl: String,
     sourceFor: (ServerEntry) -> com.cadence.music.data.source.MusicSource,
     onAdopted: (String) -> Unit,
 ): Pair<com.cadence.music.data.source.MusicSource, List<Album>> {
-    val eff = if (entry.secondaryUrl.isNullOrBlank() || activeUrl == entry.url) entry else entry.copy(url = activeUrl)
+    val eff = effectiveServerEntry(entry, activeUrl)
     val s = sourceFor(eff)
     return try {
         s to s.listAlbums()
     } catch (e: Exception) {
         if (e is CancellationException) throw e
-        if (entry.secondaryUrl.isNullOrBlank()) throw e
-        val altUrl = if (eff.url == entry.url) entry.secondaryUrl else entry.url
+        val altUrl = allowedFallbackUrl(entry, eff.url) ?: throw e
         val altSource = sourceFor(entry.copy(url = altUrl))
         val altAlbums = altSource.listAlbums()
         onAdopted(altUrl)
         altSource to altAlbums
     }
+}
+
+internal suspend fun streamUrlWithFailover(
+    entry: ServerEntry,
+    activeUrl: String,
+    track: Track,
+    remote: String,
+    sourceFor: (ServerEntry) -> com.cadence.music.data.source.MusicSource,
+    onAdopted: (String) -> Unit,
+): String? {
+    val eff = effectiveServerEntry(entry, activeUrl)
+    val remoteTrack = track.copy(key = remote)
+    val url = runNonCancelCatching(null) { sourceFor(eff).streamUrl(remoteTrack) }
+    if (url != null) return url
+
+    val altUrl = allowedFallbackUrl(entry, eff.url) ?: return null
+    val altUrlResult = runNonCancelCatching(null) { sourceFor(entry.copy(url = altUrl)).streamUrl(remoteTrack) }
+    if (altUrlResult != null) onAdopted(altUrl)
+    return altUrlResult
+}
+
+internal suspend fun downloadUrlWithFailover(
+    entry: ServerEntry,
+    activeUrl: String,
+    remote: String,
+    format: String,
+    bitrate: Int,
+    sourceFor: (ServerEntry) -> com.cadence.music.data.source.MusicSource,
+    onAdopted: (String) -> Unit,
+): String? {
+    val eff = effectiveServerEntry(entry, activeUrl)
+    return try {
+        sourceFor(eff).downloadUrl(remote, format, bitrate)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: java.io.IOException) {
+        val altUrl = allowedFallbackUrl(entry, eff.url) ?: throw e
+        val url = sourceFor(entry.copy(url = altUrl)).downloadUrl(remote, format, bitrate)
+        onAdopted(altUrl)
+        url
+    }
+}
+
+internal suspend fun pingWithFailover(
+    entry: ServerEntry,
+    sourceFor: (ServerEntry) -> com.cadence.music.data.source.MusicSource,
+    onAdopted: (String) -> Unit,
+): Boolean {
+    if (runNonCancelCatching(false) { sourceFor(entry.copy(url = entry.url)).ping() }) {
+        onAdopted(entry.url)
+        return true
+    }
+    val altUrl = allowedFallbackUrl(entry, entry.url) ?: return false
+    if (runNonCancelCatching(false) { sourceFor(entry.copy(url = altUrl)).ping() }) {
+        onAdopted(altUrl)
+        return true
+    }
+    return false
 }
 
 internal suspend fun syncAlbumsWithRetry(

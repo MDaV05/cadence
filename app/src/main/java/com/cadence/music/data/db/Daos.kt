@@ -26,6 +26,9 @@ interface TrackDao {
     @RawQuery(observedEntities = [TrackEntity::class])
     suspend fun tracksByQuery(query: SupportSQLiteQuery): List<TrackEntity>
 
+    @RawQuery(observedEntities = [TrackEntity::class])
+    fun observeTracksFor(query: SupportSQLiteQuery): Flow<List<TrackEntity>>
+
     @Query("SELECT * FROM tracks WHERE id = :id")
     suspend fun byId(id: Long): TrackEntity?
 
@@ -81,6 +84,9 @@ interface TrackDao {
 
     @Query("SELECT * FROM tracks WHERE albumNorm = :norm ORDER BY trackNumber")
     suspend fun byAlbumNorm(norm: String): List<TrackEntity>
+
+    @Query("SELECT * FROM tracks WHERE albumNorm = :norm ORDER BY trackNumber")
+    fun observeByAlbumNorm(norm: String): Flow<List<TrackEntity>>
 
     @Query(
         "SELECT MIN(albumName) AS name, MIN(artistName) AS artistName, albumNorm AS norm, COUNT(DISTINCT LOWER(TRIM(title))) AS trackCount " +
