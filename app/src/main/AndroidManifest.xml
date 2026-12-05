@@ -84,14 +84,16 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.cadence.music.WIDGET_TOGGLE" />
-                <action android:name="com.cadence.music.WIDGET_NEXT" />
-                <action android:name="com.cadence.music.WIDGET_PREV" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_player_info" />
         </receiver>
+
+        <!-- Widget transport actions (toggle / next / prev) via explicit PendingIntent only. -->
+        <receiver
+            android:name=".playback.WidgetActionReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".playback.LargePlayerWidget"

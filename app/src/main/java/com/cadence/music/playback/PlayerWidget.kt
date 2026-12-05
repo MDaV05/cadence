@@ -16,6 +16,7 @@ import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.widget.RemoteViews
 import androidx.core.graphics.createBitmap
+import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import coil.imageLoader
@@ -58,34 +59,15 @@ class PlayerWidget : AppWidgetProvider() {
         onWidgetDisabled(context)
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_TOGGLE, ACTION_NEXT, ACTION_PREV -> {
-                val pending = goAsync()
-                widgetScope.launch {
-                    try {
-                        withTimeoutOrNull(GO_ASYNC_TIMEOUT_MS) {
-                            withController(context) { c ->
-                                when (intent.action) {
-                                    ACTION_TOGGLE -> if (c.isPlaying) c.pause() else c.play()
-                                    ACTION_NEXT -> c.seekToNextMediaItem()
-                                    ACTION_PREV -> c.seekToPreviousMediaItem()
-                                }
-                            }
-                        }
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-        }
-    }
-
     companion object {
         const val ACTION_TOGGLE = "com.cadence.music.WIDGET_TOGGLE"
         const val ACTION_NEXT = "com.cadence.music.WIDGET_NEXT"
         const val ACTION_PREV = "com.cadence.music.WIDGET_PREV"
+
+        internal const val WIDGET_PENDING_INTENT_FLAGS =
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        internal val actionReceiverClass: Class<*> = WidgetActionReceiver::class.java
 
         private const val GO_ASYNC_TIMEOUT_MS = 5_000L
         private const val CONTROLLER_CONNECT_TIMEOUT_MS = 4_000L
@@ -224,12 +206,47 @@ class PlayerWidget : AppWidgetProvider() {
             }
         }
 
+        internal fun isTransportAction(action: String?): Boolean =
+            action == ACTION_TOGGLE || action == ACTION_NEXT || action == ACTION_PREV
+
+        internal fun executeTransportAction(action: String?, player: Player): Boolean {
+            when (action) {
+                ACTION_TOGGLE -> if (player.isPlaying) player.pause() else player.play()
+                ACTION_NEXT -> player.seekToNextMediaItem()
+                ACTION_PREV -> player.seekToPreviousMediaItem()
+                else -> return false
+            }
+            return true
+        }
+
+        internal fun handleTransportAction(
+            context: Context,
+            action: String?,
+            onFinished: () -> Unit,
+        ) {
+            if (!isTransportAction(action)) {
+                onFinished()
+                return
+            }
+            widgetScope.launch {
+                try {
+                    withTimeoutOrNull(GO_ASYNC_TIMEOUT_MS) {
+                        withController(context) { c ->
+                            executeTransportAction(action, c)
+                        }
+                    }
+                } finally {
+                    onFinished()
+                }
+            }
+        }
+
         private fun togglePending(context: Context, action: String) =
             PendingIntent.getBroadcast(
                 context,
                 action.hashCode(),
-                Intent(context, PlayerWidget::class.java).setAction(action),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                Intent(context, actionReceiverClass).setAction(action),
+                WIDGET_PENDING_INTENT_FLAGS,
             )
 
         private fun openAppPending(context: Context) =
@@ -239,7 +256,7 @@ class PlayerWidget : AppWidgetProvider() {
                 Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                WIDGET_PENDING_INTENT_FLAGS,
             )
 
         internal fun dpToPx(dp: Float, density: Float): Float = dp * density
