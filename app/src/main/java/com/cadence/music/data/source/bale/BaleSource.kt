@@ -1,64 +1,79 @@
 package com.cadence.music.data.source.bale
 
-import android.util.Log
 import com.cadence.music.data.prefs.ServerEntry
 import com.cadence.music.data.source.Album
+import com.cadence.music.data.source.HttpStatusException
 import com.cadence.music.data.source.MusicSource
 import com.cadence.music.data.source.Track
+import com.cadence.music.data.source.fetchJsonSameOrigin
+import com.cadence.music.data.source.optText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URI
+import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class BaleSource(
     private val entry: ServerEntry,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val fileUrlTtlMs: Long = FILE_URL_TTL_MS,
 ) : MusicSource {
 
     override val id: String = entry.id
 
     private val baseUrl: String = entry.url.ifBlank { "https://tapi.bale.ai" }.trim().removeSuffix("/")
     private val token: String = (entry.token ?: entry.password).orEmpty().trim()
+    // Screens.kt defaults blank channel input to "Bale Channel"; treat that display
+    // placeholder as unconfigured rather than passing it to getChat?chat_id=.
     private val targetChat: String = entry.user.trim()
+        .takeUnless { it.equals("Bale Channel", ignoreCase = true) }
+        .orEmpty()
+
+    private data class CachedFileUrl(val url: String, val expiresAtMs: Long)
 
     private val albumCache = ConcurrentHashMap<String, List<Track>>()
-    private val fileUrlCache = ConcurrentHashMap<String, String>()
+    private val fileUrlCache = ConcurrentHashMap<String, CachedFileUrl>()
 
-    private fun httpGet(path: String): JSONObject? {
-        if (token.isBlank()) return null
-        return runCatching {
-            val endpoint = "$baseUrl/bot$token/$path"
-            val conn = URI(endpoint).toURL().openConnection() as HttpURLConnection
-            conn.connectTimeout = 10_000
+    private fun httpGet(path: String): JSONObject {
+        if (token.isBlank()) throw IOException("Bale bot token is not configured")
+        val obj = fetchJsonSameOrigin("$baseUrl/bot$token/$path") { conn ->
             conn.readTimeout = 15_000
-            conn.requestMethod = "GET"
             conn.setRequestProperty("Accept", "application/json")
-            try {
-                if (conn.responseCode in 200..299) {
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    JSONObject(text)
-                } else {
-                    Log.w(TAG, "Bale API error: HTTP ${conn.responseCode} on $path")
-                    null
-                }
-            } finally {
-                conn.disconnect()
-            }
-        }.onFailure {
-            Log.e(TAG, "Bale API request failed on $path: ${it.message}", it)
-        }.getOrNull()
+        }
+        if (!obj.optBoolean("ok", false)) {
+            val code = obj.optInt("error_code", 0)
+            val desc = obj.optText("description") ?: "ok=false"
+            if (code > 0) throw HttpStatusException(code, "Bale API error $code on $path: $desc")
+            throw IOException("Bale API error on $path: $desc")
+        }
+        return obj
     }
 
     override suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
-        val res = httpGet("getMe")
-        res?.optBoolean("ok", false) == true
+        runCatching { httpGet("getMe").optBoolean("ok", false) }.getOrDefault(false)
     }
 
     override suspend fun listAlbums(): List<Album> = withContext(Dispatchers.IO) {
         albumCache.clear()
-        val updates = httpGet("getUpdates?limit=100") ?: return@withContext emptyList()
-        val resultArr = updates.optJSONArray("result") ?: return@withContext emptyList()
+        val updates = httpGet("getUpdates?limit=100")
+        val resultArr = updates.optJSONArray("result")
+            ?: throw IOException("Missing result in Bale getUpdates response")
+
+        var resolvedTargetId: String? = null
+        var resolvedTargetTitle: String? = null
+        var resolvedTargetUsername: String? = null
+        if (targetChat.isNotBlank()) {
+            val encodedChat = URLEncoder.encode(targetChat, "UTF-8")
+            val chatObj = try {
+                httpGet("getChat?chat_id=$encodedChat").optJSONObject("result")
+            } catch (e: HttpStatusException) {
+                if (e.code == 400) null else throw e
+            }
+            resolvedTargetId = chatObj?.optText("id")
+            resolvedTargetTitle = chatObj?.optText("title")
+            resolvedTargetUsername = chatObj?.optText("username")
+        }
 
         val chatTracks = mutableMapOf<String, MutableList<Track>>()
         val chatTitles = mutableMapOf<String, String>()
@@ -72,24 +87,34 @@ class BaleSource(
                 ?: continue
 
             val chat = msg.optJSONObject("chat") ?: continue
-            val chatId = chat.optString("id", "")
-            val chatTitle = chat.optString("title", chat.optString("username", "Bale Music Channel"))
-            if (chatId.isBlank()) continue
+            val chatId = chat.optText("id") ?: continue
+            val chatUsername = chat.optText("username")
+            val chatTitle = chat.optText("title") ?: chatUsername ?: "Bale Music Channel"
+
+            if (targetChat.isNotBlank()) {
+                val targetHandle = targetChat.removePrefix("@")
+                val matches = chatId == resolvedTargetId ||
+                    chatId == targetChat ||
+                    (chatUsername != null && (chatUsername.equals(targetHandle, ignoreCase = true) || chatUsername.equals(resolvedTargetUsername, ignoreCase = true))) ||
+                    chatTitle.equals(targetChat, ignoreCase = true) ||
+                    (resolvedTargetTitle != null && chatTitle.equals(resolvedTargetTitle, ignoreCase = true))
+                if (!matches) continue
+            }
+
             chatTitles[chatId] = chatTitle
 
             val audio = msg.optJSONObject("audio")
                 ?: msg.optJSONObject("voice")
                 ?: msg.optJSONObject("document")?.takeIf {
-                    it.optString("mime_type", "").startsWith("audio/")
+                    it.optText("mime_type")?.startsWith("audio/") == true
                 } ?: continue
 
-            val fileId = audio.optString("file_id", "")
-            if (fileId.isBlank()) continue
+            val fileId = audio.optText("file_id") ?: continue
 
-            val title = audio.optString("title").ifBlank {
-                audio.optString("file_name", "Track ${msg.optLong("message_id")}").substringBeforeLast('.')
-            }
-            val performer = audio.optString("performer").ifBlank { chatTitle }
+            val title = audio.optText("title") ?: (
+                audio.optText("file_name") ?: "Track ${msg.optLong("message_id")}"
+            ).substringBeforeLast('.')
+            val performer = audio.optText("performer") ?: chatTitle
             val duration = audio.optLong("duration", 0L)
             val albumKey = "bale:chat:$chatId"
 
@@ -108,23 +133,9 @@ class BaleSource(
             chatTracks.getOrPut(albumKey) { mutableListOf() }.add(track)
         }
 
-        // If targetChat is specified, ensure it is represented
-        if (targetChat.isNotBlank()) {
-            val directChat = httpGet("getChat?chat_id=$targetChat")
-            val chatObj = directChat?.optJSONObject("result")
-            if (chatObj != null) {
-                val cId = chatObj.optString("id", targetChat)
-                val cTitle = chatObj.optString("title", chatObj.optString("username", targetChat))
-                val aKey = "bale:chat:$cId"
-                chatTitles[cId] = cTitle
-                if (!chatTracks.containsKey(aKey)) {
-                    chatTracks[aKey] = mutableListOf()
-                }
-            }
-        }
-
         val albums = mutableListOf<Album>()
         for ((albumKey, tracks) in chatTracks) {
+            if (tracks.isEmpty()) continue
             val chatId = albumKey.removePrefix("bale:chat:")
             val title = chatTitles[chatId] ?: "Bale Channel"
             albumCache[albumKey] = tracks
@@ -146,29 +157,32 @@ class BaleSource(
         return albumCache[albumKey] ?: emptyList()
     }
 
+    private fun resolveFileUrl(fileId: String): String? {
+        if (token.isBlank() || fileId.isBlank()) return null
+        val now = clockMs()
+        fileUrlCache[fileId]?.let { cached ->
+            if (now < cached.expiresAtMs) return cached.url
+        }
+        val encodedId = URLEncoder.encode(fileId, "UTF-8")
+        val res = httpGet("getFile?file_id=$encodedId")
+        val filePath = res.optJSONObject("result")?.optText("file_path")?.trimStart('/') ?: return null
+        if (filePath.isBlank() || filePath.contains("..") || filePath.contains("://")) return null
+        val directUrl = "$baseUrl/file/bot$token/$filePath"
+        fileUrlCache[fileId] = CachedFileUrl(directUrl, now + fileUrlTtlMs)
+        return directUrl
+    }
+
     override suspend fun streamUrl(track: Track): String? = withContext(Dispatchers.IO) {
-        val fileId = track.key.removePrefix("bale:")
-        fileUrlCache[fileId]?.let { return@withContext it }
-
-        val res = httpGet("getFile?file_id=$fileId") ?: return@withContext null
-        val filePath = res.optJSONObject("result")?.optString("file_path", "")
-        if (!filePath.isNullOrBlank()) {
-            val directUrl = "$baseUrl/file/bot$token/$filePath"
-            fileUrlCache[fileId] = directUrl
-            directUrl
-        } else null
+        resolveFileUrl(track.key.removePrefix("bale:"))
     }
 
-    override suspend fun scan(): List<Track> {
-        return listAlbums().flatMap { albumTracksByKey(it.key) }
-    }
-
-    override fun downloadUrl(songId: String, format: String, bitrate: Int): String? {
-        val fileId = songId.removePrefix("bale:")
-        return fileUrlCache[fileId]
-    }
+    override suspend fun downloadUrl(songId: String, format: String, bitrate: Int): String? =
+        withContext(Dispatchers.IO) {
+            resolveFileUrl(songId.removePrefix("bale:"))
+        }
 
     companion object {
-        private const val TAG = "BaleSource"
+        // Bale Bot API file_path URLs expire; keep cached paths well under ~1h.
+        internal const val FILE_URL_TTL_MS = 30L * 60 * 1000
     }
 }
