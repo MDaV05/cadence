@@ -141,7 +141,7 @@ abstract class AppDatabase : RoomDatabase() {
                         val album = c.getString(albumIdx).orEmpty()
                         db.execSQL(
                             "UPDATE tracks SET artistName = ?, albumNorm = ? WHERE id = ?",
-                            arrayOf(primaryArtist(artist), albumNormKey(album, artist), id),
+                            arrayOf<Any>(primaryArtist(artist), albumNormKey(album, artist), id),
                         )
                     }
                 }
@@ -185,7 +185,7 @@ abstract class AppDatabase : RoomDatabase() {
                         val primary = primaryArtist(artist)
                         db.execSQL(
                             "UPDATE tracks SET artistName = ?, albumNorm = ? WHERE id = ?",
-                            arrayOf(primary, albumNormKey(album, primary), id),
+                            arrayOf<Any>(primary, albumNormKey(album, primary), id),
                         )
                     }
                 }
@@ -274,9 +274,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_16_17,
                     MIGRATION_17_18,
                 )
-                // No paths exist from schema 1/2 (they predate exported schemas);
-                // those dev-only installs rebuild destructively instead of crashing.
-                // ponytail: downgrade-only — a missing v9 migration must crash loudly, never wipe.
+                // Downgrade-only destructive fallback: missing upgrade migrations
+                // crash loudly instead of silently wiping user libraries.
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
     }

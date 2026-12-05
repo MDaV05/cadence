@@ -140,7 +140,7 @@ object TrackQueries {
         return SimpleSQLiteQuery(
             "SELECT * FROM tracks WHERE artistName IN ($namePlaceholders) AND (sourceId IN ($placeholders) " +
                 "OR (? AND sourceId != 'local' AND path LIKE 'file:%'))$extraSql ORDER BY artistName",
-            arrayOf(*nameArgs, *sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
+            arrayOf<Any>(*nameArgs, *sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
         )
     }
 
@@ -187,7 +187,7 @@ object TrackQueries {
             "$select AND (t.sourceId IN ($placeholders) " +
                 "OR (? AND t.sourceId != 'local' AND t.path LIKE 'file:%'))$extraSql " +
                 "ORDER BY t.artistName COLLATE NOCASE",
-            arrayOf(*sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
+            arrayOf<Any>(*sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
         )
     }
 
@@ -219,7 +219,7 @@ object TrackQueries {
                 "FROM tracks WHERE albumName != '' AND (sourceId IN ($placeholders) " +
                 "OR (? AND sourceId != 'local' AND path LIKE 'file:%'))$extraSql " +
                 "GROUP BY albumNorm ORDER BY name COLLATE NOCASE",
-            arrayOf(*sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
+            arrayOf<Any>(*sorted.toTypedArray(), if (includeDownloaded) 1 else 0, *extraArgs),
         )
     }
 

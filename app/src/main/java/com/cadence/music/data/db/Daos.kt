@@ -35,6 +35,9 @@ interface TrackDao {
     @Query("SELECT * FROM tracks WHERE albumKey = :albumKey")
     suspend fun byAlbumKey(albumKey: String): List<TrackEntity>
 
+    @Query("SELECT * FROM tracks WHERE sourceId = :sourceId AND serverId IN (:serverIds)")
+    suspend fun bySourceAndServerIds(sourceId: String, serverIds: List<String>): List<TrackEntity>
+
     @Query("SELECT COUNT(DISTINCT CASE WHEN albumNorm != '' THEN albumNorm || '::' || LOWER(TRIM(title)) ELSE '::' || LOWER(TRIM(artistName)) || '::' || LOWER(TRIM(title)) END) FROM tracks")
     suspend fun count(): Int
 
@@ -191,6 +194,10 @@ interface LyricsDao {
             "(SELECT id FROM tracks WHERE sourceId = :sourceId)"
     )
     suspend fun deleteEmptyForSource(sourceId: String): Int
+
+    /** Drops lyrics rows pointing at tracks that no longer exist. */
+    @Query("DELETE FROM lyrics WHERE trackId NOT IN (SELECT id FROM tracks)")
+    suspend fun deleteOrphanRows(): Int
 }
 
 @Dao
@@ -231,6 +238,12 @@ interface OverrideDao {
 
     @Query("SELECT * FROM track_art_override WHERE trackId = :id")
     suspend fun trackArt(id: Long): TrackArtOverrideEntity?
+
+    @Query("SELECT * FROM track_art_override WHERE trackId NOT IN (SELECT id FROM tracks)")
+    suspend fun orphanTrackArts(): List<TrackArtOverrideEntity>
+
+    @Query("DELETE FROM track_art_override WHERE trackId NOT IN (SELECT id FROM tracks)")
+    suspend fun deleteOrphanTrackArtRows(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAlbumArt(row: AlbumArtOverrideEntity)
@@ -311,6 +324,32 @@ interface DownloadDao {
         status: String,
         bytesDone: Long,
         totalBytes: Long,
+        now: Long = System.currentTimeMillis(),
+    ): Int
+
+    @Query(
+        "UPDATE downloads SET status = 'done', bytesDone = :bytesDone, " +
+            "totalBytes = :totalBytes, transcode = :transcode, errorText = NULL, " +
+            "attempts = 0, nextAttemptAt = 0, updatedAt = :now " +
+            "WHERE trackServerId = :serverId AND sourceId = :sourceId"
+    )
+    suspend fun updateCompletedDownload(
+        serverId: String,
+        sourceId: String,
+        bytesDone: Long,
+        totalBytes: Long,
+        transcode: String?,
+        now: Long = System.currentTimeMillis(),
+    ): Int
+
+    @Query(
+        "UPDATE downloads SET transcode = :transcode, updatedAt = :now " +
+            "WHERE trackServerId = :serverId AND sourceId = :sourceId"
+    )
+    suspend fun updateTranscode(
+        serverId: String,
+        sourceId: String,
+        transcode: String?,
         now: Long = System.currentTimeMillis(),
     ): Int
 
