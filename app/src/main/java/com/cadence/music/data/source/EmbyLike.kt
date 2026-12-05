@@ -31,10 +31,10 @@ abstract class EmbyLikeSource(
     abstract suspend fun authenticate(): Pair<String, String>?
 
     override suspend fun ping(): Boolean =
-        runCatching { get("Users/${uid()}") != null }.getOrDefault(false)
+        runCatching { get("Users/${uid()}"); true }.getOrDefault(false)
 
     fun streamUrlFor(remoteId: String): String = "${base()}/Audio/$remoteId/stream?api_key=${token()}"
-    override fun downloadUrl(songId: String, format: String, bitrate: Int): String =
+    override suspend fun downloadUrl(songId: String, format: String, bitrate: Int): String =
         "${base()}/Items/${songId.removePrefix(prefix())}/Download?api_key=${token()}"
     override suspend fun coverArtUrl(albumKey: String): String =
         "${base()}/Items/${albumKey.removePrefix(prefix())}/Images/Primary?api_key=${token()}"
@@ -49,9 +49,6 @@ abstract class EmbyLikeSource(
         if (starred) post("Users/${uid()}/FavoriteItems/$id") else delete("Users/${uid()}/FavoriteItems/$id")
     }
 
-    // scan() no-op: library sync uses listAlbums+albumTracksByKey (same as Subsonic callers).
-    override suspend fun scan(): List<Track> = emptyList()
-
     override suspend fun listAlbums(): List<Album> {
         val out = mutableListOf<Album>()
         var start = 0
@@ -59,16 +56,18 @@ abstract class EmbyLikeSource(
             val obj = get(
                 "Users/${uid()}/Items?Recursive=true&IncludeItemTypes=MusicAlbum" +
                     "&SortBy=SortName&Fields=ProductionYear&StartIndex=$start&Limit=500",
-            ) ?: break
-            val items = obj.optJSONArray("Items") ?: break
+            )
+            val items = obj.optJSONArray("Items")
+                ?: throw java.io.IOException("Missing Items in Emby/Jellyfin album response")
             if (items.length() == 0) break
             for (i in 0 until items.length()) {
                 val a = items.getJSONObject(i)
+                val albumId = a.optText("Id") ?: continue
                 out += Album(
-                    key = "${prefix()}${a.getString("Id")}",
+                    key = "${prefix()}$albumId",
                     sourceId = id,
-                    title = a.optString("Name", "Unknown"),
-                    artist = a.optString("AlbumArtist", ""),
+                    title = a.optText("Name") ?: "Unknown",
+                    artist = a.optText("AlbumArtist") ?: "",
                     year = a.optInt("ProductionYear", 0).takeIf { it > 0 },
                 )
             }
@@ -77,85 +76,62 @@ abstract class EmbyLikeSource(
         return out
     }
 
+    private fun trackArtist(s: org.json.JSONObject): String {
+        val artists = s.optJSONArray("Artists")
+        if (artists != null && artists.length() > 0) {
+            val joined = (0 until artists.length())
+                .mapNotNull { i ->
+                    if (artists.isNull(i)) null
+                    else artists.optString(i, "").takeIf { it.isNotBlank() }
+                }
+                .joinToString(", ")
+            if (joined.isNotBlank()) return joined
+        }
+        val artistItems = s.optJSONArray("ArtistItems")
+        if (artistItems != null && artistItems.length() > 0) {
+            val joined = (0 until artistItems.length())
+                .mapNotNull { i -> artistItems.optJSONObject(i)?.optText("Name") }
+                .joinToString(", ")
+            if (joined.isNotBlank()) return joined
+        }
+        return s.optText("AlbumArtist") ?: ""
+    }
+
     override suspend fun albumTracksByKey(albumKey: String): List<Track> {
         val albumId = albumKey.removePrefix(prefix())
         val obj = get(
             "Users/${uid()}/Items?ParentId=$albumId&Recursive=true" +
                 "&IncludeItemTypes=Audio&Fields=RunTimeTicks,IndexNumber,Size",
-        ) ?: return emptyList()
-        val items = obj.optJSONArray("Items") ?: return emptyList()
-        return (0 until items.length()).map { i ->
+        )
+        val items = obj.optJSONArray("Items")
+            ?: throw java.io.IOException("Missing Items in Emby/Jellyfin track response")
+        return (0 until items.length()).mapNotNull { i ->
             val s = items.getJSONObject(i)
+            val songId = s.optText("Id") ?: return@mapNotNull null
             Track(
-                key = "${prefix()}${s.getString("Id")}",
+                key = "${prefix()}$songId",
                 sourceId = id,
-                title = s.optString("Name", "Unknown"),
-                artist = s.optString("AlbumArtist", ""),
-                album = s.optString("Album", ""),
-                albumKey = s.optString("AlbumId", null)?.let { "${prefix()}$it" } ?: albumKey,
+                title = s.optText("Name") ?: "Unknown",
+                artist = trackArtist(s),
+                album = s.optText("Album") ?: "",
+                albumKey = s.optText("AlbumId")?.let { "${prefix()}$it" } ?: albumKey,
                 durationMs = s.optLong("RunTimeTicks", 0) / 10_000,
                 localPath = null,
-                streamUrl = streamUrlFor(s.getString("Id")),
+                streamUrl = streamUrlFor(songId),
+                albumArtist = s.optText("AlbumArtist"),
                 sizeBytes = s.optLong("Size", 0),
+                trackNumber = s.optInt("IndexNumber", 0).coerceAtLeast(0),
             )
         }
     }
 
-    override suspend fun search(query: String): List<Track> {
-        val q = java.net.URLEncoder.encode(query, "UTF-8")
-        val obj = get(
-            "Users/${uid()}/Items?Recursive=true&IncludeItemTypes=Audio&SearchTerm=$q&Limit=50&Fields=Size",
-        ) ?: return emptyList()
-        val items = obj.optJSONArray("Items") ?: return emptyList()
-        return (0 until items.length()).map { i ->
-            val s = items.getJSONObject(i)
-            Track(
-                key = "${prefix()}${s.getString("Id")}",
-                sourceId = id,
-                title = s.optString("Name", "Unknown"),
-                artist = s.optString("AlbumArtist", ""),
-                album = s.optString("Album", ""),
-                albumKey = s.optString("AlbumId", null)?.let { "${prefix()}$it" },
-                durationMs = s.optLong("RunTimeTicks", 0) / 10_000,
-                localPath = null,
-                streamUrl = streamUrlFor(s.getString("Id")),
-                sizeBytes = s.optLong("Size", 0),
-            )
-        }
-    }
-
-    protected suspend fun get(path: String): org.json.JSONObject? =
+    protected suspend fun get(path: String): org.json.JSONObject =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                // R3-07: no auto-follow — X-Emby-Token must never ride to another host.
-                val open = { url: java.net.URL ->
-                    (url.openConnection() as java.net.HttpURLConnection).apply {
-                        connectTimeout = 10_000
-                        readTimeout = 30_000
-                        setRequestProperty("X-Emby-Authorization", EmbyLikeAuthHeader("Cadence", "0.2.0", deviceId, null))
-                        if (token().isNotEmpty()) setRequestProperty("X-Emby-Token", token())
-                        instanceFollowRedirects = false
-                    }
-                }
-                var conn = open(java.net.URL("${base()}/$path"))
-                try {
-                    var code = conn.responseCode
-                    var hops = 0
-                    while (code in 300..399 && hops < 3) {
-                        val loc = conn.getHeaderField("Location") ?: break
-                        val next = java.net.URL(conn.getURL(), loc)
-                        if (!sameOrigin(conn.getURL().toString(), next.toString())) break
-                        conn.disconnect()
-                        conn = open(next)
-                        code = conn.responseCode
-                        hops++
-                    }
-                    if (code !in 200..299) return@runCatching null
-                    org.json.JSONObject(conn.inputStream.bufferedReader().readText())
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrNull()
+            // R3-07: no auto-follow — X-Emby-Token must never ride to another host.
+            fetchJsonSameOrigin("${base()}/$path") { conn ->
+                conn.setRequestProperty("X-Emby-Authorization", EmbyLikeAuthHeader("Cadence", "0.2.0", deviceId, null))
+                if (token().isNotEmpty()) conn.setRequestProperty("X-Emby-Token", token())
+            }
         }
 
     protected suspend fun post(path: String, body: String = ""): Boolean =
@@ -213,9 +189,9 @@ abstract class EmbyLikeSource(
                 try {
                     conn.outputStream.bufferedWriter().use { it.write(body) }
                     if (conn.responseCode !in 200..299) return@runCatching null
-                    val obj = org.json.JSONObject(conn.inputStream.bufferedReader().readText())
-                    val token = obj.optString("AccessToken", null) ?: return@runCatching null
-                    val userId = obj.optJSONObject("User")?.optString("Id", null) ?: return@runCatching null
+                    val obj = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    val token = obj.optText("AccessToken") ?: return@runCatching null
+                    val userId = obj.optJSONObject("User")?.optText("Id") ?: return@runCatching null
                     token to userId
                 } finally {
                     conn.disconnect()

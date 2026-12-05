@@ -19,7 +19,17 @@ data class Track(
     val genre: String? = null,
     // Advertised source file size, when the backend exposes one.
     val sizeBytes: Long = 0,
+    val trackNumber: Int = 0,
+    // Last modification timestamp in seconds (local MediaStore DATE_MODIFIED).
+    val modifiedSec: Long = 0,
 )
+
+/** Returns trimmed non-blank string, or null when missing, empty, or explicit JSON null. */
+internal fun org.json.JSONObject.optText(key: String): String? =
+    if (isNull(key)) null else optString(key, "").takeIf { it.isNotBlank() }
+
+/** Non-2xx HTTP failure (subclass of IOException so callers treat HTTP failures uniformly). */
+internal class HttpStatusException(val code: Int, message: String) : java.io.IOException(message)
 
 data class Album(
     val key: String,

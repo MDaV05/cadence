@@ -5,8 +5,6 @@ import com.cadence.music.data.metadata.SyncedLine
 import com.cadence.music.data.prefs.ServerConfig
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 
 class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSource {
@@ -40,58 +38,16 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
     private suspend fun get(endpoint: String, params: Map<String, String> = emptyMap()): JSONObject =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             // R3-07: no auto-follow — the u/t/s credential query must never ride to another host.
-            val open = { url: URL ->
-                (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 30_000
-                    instanceFollowRedirects = false
-                }
+            val root = fetchJsonSameOrigin(url(endpoint, params))
+            val resp = root.optJSONObject("subsonic-response")
+                ?: throw IOException("Missing subsonic-response for $endpoint")
+            if (resp.optText("status") != "ok") {
+                throw IOException("Subsonic error: ${resp.optJSONObject("error")}")
             }
-            var conn = open(URL(url(endpoint, params)))
-            try {
-                var code = conn.responseCode
-                var hops = 0
-                while (code in 300..399 && hops < 3) {
-                    val loc = conn.getHeaderField("Location") ?: break
-                    val next = URL(conn.getURL(), loc)
-                    if (!sameOrigin(conn.getURL().toString(), next.toString())) break
-                    conn.disconnect()
-                    conn = open(next)
-                    code = conn.responseCode
-                    hops++
-                }
-                if (code !in 200..299) throw IOException("$code $endpoint")
-                val body = conn.inputStream.bufferedReader().readText()
-                val resp = JSONObject(body).getJSONObject("subsonic-response")
-                if (resp.getString("status") != "ok") {
-                    throw IOException("Subsonic error: ${resp.optJSONObject("error")}")
-                }
-                resp
-            } finally {
-                conn.disconnect()
-            }
+            resp
         }
 
     override suspend fun ping(): Boolean = try { get("ping"); true } catch (_: Exception) { false }
-
-    override suspend fun scan(): List<Track> {
-        val tracks = mutableListOf<Track>()
-        var offset = 0
-        while (true) {
-            val resp = get(
-                "getAlbumList2",
-                mapOf("type" to "alphabeticalByName", "size" to "500", "offset" to offset.toString()),
-            )
-            val albums = resp.optJSONObject("albumList2")?.optJSONArray("album") ?: break
-            if (albums.length() == 0) break
-            for (i in 0 until albums.length()) {
-                val albumId = albums.getJSONObject(i).getString("id")
-                tracks += albumTracks(albumId)
-            }
-            offset += albums.length()
-        }
-        return tracks
-    }
 
     override suspend fun listAlbums(): List<Album> {
         val out = mutableListOf<Album>()
@@ -105,13 +61,14 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
             if (albums.length() == 0) break
             for (i in 0 until albums.length()) {
                 val a = albums.getJSONObject(i)
+                val albumId = a.optText("id") ?: continue
                 out += Album(
-                    key = "sub:${a.getString("id")}",
+                    key = "sub:$albumId",
                     sourceId = id,
-                    title = a.optString("name", "Unknown"),
-                    artist = a.optString("artist", ""),
+                    title = a.optText("name") ?: "Unknown",
+                    artist = a.optText("artist") ?: "",
                     year = a.optInt("year", 0).takeIf { it > 0 },
-                    remoteCreated = a.optString("created", null),
+                    remoteCreated = a.optText("created"),
                 )
             }
             offset += albums.length()
@@ -125,23 +82,25 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
     private suspend fun albumTracks(albumId: String): List<Track> {
         val resp = get("getAlbum", mapOf("id" to albumId))
         val album = resp.getJSONObject("album")
-        val albumName = album.optString("name", "Unknown")
+        val albumName = album.optText("name") ?: "Unknown"
         val key = "sub:$albumId"
         val songs = album.optJSONArray("song") ?: return emptyList()
-        return (0 until songs.length()).map { i ->
+        return (0 until songs.length()).mapNotNull { i ->
             val s = songs.getJSONObject(i)
+            val songId = s.optText("id") ?: return@mapNotNull null
             Track(
-                key = "sub:${s.getString("id")}",
+                key = "sub:$songId",
                 sourceId = id,
-                title = s.optString("title", "Unknown"),
-                artist = s.optString("artist", ""),
+                title = s.optText("title") ?: "Unknown",
+                artist = s.optText("artist") ?: "",
                 album = albumName,
                 albumKey = key,
                 durationMs = s.optLong("duration", 0) * 1000,
                 localPath = null,
-                streamUrl = streamUrlFor(s.getString("id")),
+                streamUrl = streamUrlFor(songId),
                 starred = s.has("starred"),
                 sizeBytes = s.optLong("size", 0),
+                trackNumber = s.optInt("track", 0).coerceAtLeast(0),
             )
         }
     }
@@ -155,29 +114,9 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
     override suspend fun coverArtUrl(albumKey: String): String =
         url("getCoverArt", mapOf("id" to albumKey.removePrefix("sub:")))
 
-    override suspend fun search(query: String): List<Track> {
-        val resp = get("search3", mapOf("query" to query, "songCount" to "50"))
-        val songs = resp.getJSONObject("searchResult3").optJSONArray("song") ?: return emptyList()
-        return (0 until songs.length()).map { i ->
-            val s = songs.getJSONObject(i)
-            Track(
-                key = "sub:${s.getString("id")}",
-                sourceId = id,
-                title = s.optString("title", "Unknown"),
-                artist = s.optString("artist", ""),
-                album = s.optString("album", ""),
-                albumKey = s.optString("albumId", null)?.let { "sub:$it" },
-                durationMs = s.optLong("duration", 0) * 1000,
-                localPath = null,
-                streamUrl = streamUrlFor(s.getString("id")),
-                sizeBytes = s.optLong("size", 0),
-            )
-        }
-    }
-
     private fun streamUrlFor(songId: String) = url("stream", mapOf("id" to songId))
 
-    override fun downloadUrl(songId: String, format: String, bitrate: Int): String {
+    override suspend fun downloadUrl(songId: String, format: String, bitrate: Int): String {
         val id = songId.removePrefix("sub:")
         return if (format == "raw") url("download", mapOf("id" to id))
         else url(
@@ -212,7 +151,7 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
         // Legacy endpoint: one plain-text blob, no timestamps.
         return runCatching {
             val value = get("getLyrics", mapOf("artist" to artist, "title" to title))
-                .optJSONObject("lyrics")?.optString("value", "").orEmpty().trim()
+                .optJSONObject("lyrics")?.optText("value")?.trim().orEmpty()
             value.takeIf { it.isNotBlank() }?.let { it to false }
         }.getOrNull()
     }
@@ -237,14 +176,14 @@ class SubsonicSource(private val configProvider: () -> ServerConfig?) : MusicSou
                     val offset = e.optLong("offset", 0L)
                     val synced = (0 until lines.length()).mapNotNull { j ->
                         val l = lines.optJSONObject(j) ?: return@mapNotNull null
-                        l.optString("value", "").takeIf { it.isNotBlank() }
+                        l.optText("value")
                             ?.let { SyncedLine(l.optLong("start", 0L) + offset, it) }
                     }
                     if (synced.isNotEmpty()) return LrcLib.toLrcText(synced) to true
                 } else if (plain == null) {
                     val text = (0 until lines.length())
                         .mapNotNull { j ->
-                            lines.optJSONObject(j)?.optString("value", "")?.takeIf { it.isNotBlank() }
+                            lines.optJSONObject(j)?.optText("value")
                         }.joinToString("\n")
                     if (text.isNotBlank()) plain = text
                 }
