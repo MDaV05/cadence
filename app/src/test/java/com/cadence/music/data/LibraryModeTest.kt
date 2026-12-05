@@ -16,7 +16,14 @@ class LibraryModeTest {
 
     @Test
     fun `api only maps to all server sources`() {
-        assertEquals(setOf("subsonic", "jellyfin", "emby", "plex", "telegram"), sourcesFor(LibraryMode.API_ONLY))
+        assertEquals(setOf("subsonic", "jellyfin", "emby", "plex", "telegram", "bale"), sourcesFor(LibraryMode.API_ONLY))
+    }
+
+    @Test
+    fun `albumsForQuery in api only includes bale and telegram`() {
+        val q = com.cadence.music.data.db.TrackQueries.albumsForQuery(sourcesFor(LibraryMode.API_ONLY)!!)
+        assertEquals(6, q.argCount)
+        assertTrue(sourcesFor(LibraryMode.API_ONLY)!!.containsAll(listOf("bale", "telegram")))
     }
 
     @Test

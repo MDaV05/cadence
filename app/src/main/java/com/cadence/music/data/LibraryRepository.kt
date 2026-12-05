@@ -7,6 +7,7 @@ import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import androidx.core.content.edit
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -59,7 +60,7 @@ import kotlinx.coroutines.withContext
 
 fun sourcesFor(mode: LibraryMode): Set<String>? = when (mode) {
     LibraryMode.LOCAL_ONLY -> setOf("local")
-    LibraryMode.API_ONLY -> setOf("subsonic", "jellyfin", "emby", "plex", "telegram")
+    LibraryMode.API_ONLY -> setOf("subsonic", "jellyfin", "emby", "plex", "telegram", "bale")
     LibraryMode.HYBRID -> null // null = all sources (future-proof; never enumerate)
 }
 
@@ -225,10 +226,22 @@ class LibraryRepository(
         return null
     }
 
-    fun downloadUrlFor(serverId: String, format: String, bitrate: Int): String? {
+    suspend fun downloadUrlFor(serverId: String, format: String, bitrate: Int): String? {
         val entry = entryForServerId(serverId) ?: return null
         val remote = remoteKey(serverId, entry)
-        return activeSourceFor(entry).downloadUrl(remote, format, bitrate)
+        val s = activeSourceFor(entry)
+        return try {
+            s.downloadUrl(remote, format, bitrate)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            if (!entry.secondaryUrl.isNullOrBlank()) {
+                val altUrl = switchActiveUrl(entry.id) ?: throw e
+                sourceFor(entry.copy(url = altUrl)).downloadUrl(remote, format, bitrate)
+            } else {
+                throw e
+            }
+        }
     }
 
     suspend fun coverArtFor(albumKey: String): String? {
@@ -339,6 +352,7 @@ class LibraryRepository(
     // no placeholders (counts shift during sync anyway).
     private val trackPagingConfig = PagingConfig(pageSize = 50, maxSize = 300, enablePlaceholders = false)
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun tracksPaged(sort: SongSort, ascending: Boolean): Flow<PagingData<TrackEntity>> =
         observeFilterState().flatMapLatest { filter ->
             Pager(trackPagingConfig) {
@@ -356,6 +370,7 @@ class LibraryRepository(
             }.flow
         }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun searchPaged(query: String): Flow<PagingData<TrackEntity>> =
         observeFilterState().flatMapLatest { filter ->
             Pager(trackPagingConfig) {
@@ -371,13 +386,14 @@ class LibraryRepository(
                 )
             }.flow
         }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun albums(): Flow<List<AlbumEntity>> =
         observeModeAndActive().flatMapLatest { (mode, active) ->
             val base = when (mode) {
                 // A downloaded album stays visible via its tracks' files (albums carry no path).
                 LibraryMode.LOCAL_ONLY -> db.albumDao().observeAlbumsOffline()
                 LibraryMode.API_ONLY -> db.albumDao().observeAlbumsFor(
-                    TrackQueries.albumsForQuery(setOf("subsonic", "jellyfin", "emby", "plex"), active)
+                    TrackQueries.albumsForQuery(sourcesFor(LibraryMode.API_ONLY)!!, active)
                 )
                 LibraryMode.HYBRID -> db.albumDao().observeAll()
             }
@@ -386,6 +402,7 @@ class LibraryRepository(
                 else list.filter { isEntryActive(it.sourceId, it.serverId, active) }
             }
         }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun artistTiles(): Flow<List<ArtistTile>> =
         observeFilterState().flatMapLatest { filter ->
             val s = sourcesFor(filter.mode)
@@ -416,6 +433,7 @@ class LibraryRepository(
         ).map { it.artistName }.distinct()
     }
     /** Mode-aware total used for the Library counter; paging-safe (separate COUNT, not itemCount). */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observeTrackCount(): Flow<Int> =
         observeFilterState().flatMapLatest { filter ->
             val s = sourcesFor(filter.mode)
@@ -433,6 +451,7 @@ class LibraryRepository(
                 )
             }
         }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun albumGroups(): Flow<List<com.cadence.music.data.db.AlbumGroup>> =
         observeFilterState().flatMapLatest { filter ->
             val s = sourcesFor(filter.mode)
@@ -509,10 +528,18 @@ class LibraryRepository(
      */
     private suspend fun runSync() {
         try {
-            // Local part honors mode as today (LOCAL_ONLY/HYBRID sync local files).
-            if (prefs.mode != LibraryMode.API_ONLY) syncLocal()
             var tracksFetched = 0
             var failure: String? = null
+            // Local part honors mode as today (LOCAL_ONLY/HYBRID sync local files);
+            // failure here must not abort server syncs.
+            if (prefs.mode != LibraryMode.API_ONLY) {
+                try {
+                    syncLocal()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    failure = e.message ?: "Local scan failed"
+                }
+            }
             for (entry in prefs.servers.filter { it.active }) {
                 // One bad server must not abort the rest (same isolation as syncAll).
                 try {
@@ -537,9 +564,25 @@ class LibraryRepository(
         }
     }
 
-    suspend fun syncAll() {
-        // Local part honors mode as today (LOCAL_ONLY/HYBRID sync local files).
-        if (prefs.mode != LibraryMode.API_ONLY) syncLocal()
+    suspend fun syncAll(): SyncOutcome {
+        var outcome = SyncOutcome.SUCCESS
+        fun recordFailure(e: Throwable) {
+            outcome = when {
+                isTransientSyncError(e) -> SyncOutcome.TRANSIENT_ERROR
+                outcome == SyncOutcome.TRANSIENT_ERROR -> SyncOutcome.TRANSIENT_ERROR
+                else -> SyncOutcome.PERMANENT_ERROR
+            }
+        }
+        // Local part honors mode as today (LOCAL_ONLY/HYBRID sync local files);
+        // permission/MediaStore failures must not abort server syncs.
+        if (prefs.mode != LibraryMode.API_ONLY) {
+            try {
+                syncLocal()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                recordFailure(e)
+            }
+        }
         for (entry in prefs.servers.filter { it.active }) {
             // One bad server must not abort the rest (same isolation as per-album handling).
             try {
@@ -548,11 +591,13 @@ class LibraryRepository(
                     lastSyncError.value = lastSyncError.value - entry.id
                 }
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is CancellationException) throw e
                 lastSyncError.value = lastSyncError.value + (entry.id to (e.message ?: "Sync failed"))
+                recordFailure(e)
             }
         }
         pruneUnknownEntries()
+        return outcome
     }
 
     /**
@@ -598,7 +643,7 @@ class LibraryRepository(
         val staleAlbums = db.albumDao().observeAll().first().filter { unknown(it.serverId) }
         val staleDownloads = db.downloadDao().observeAll().first().filter { unknown(it.trackServerId) }
         if (staleTracks.isEmpty() && staleAlbums.isEmpty() && staleDownloads.isEmpty()) return
-        db.withTransaction {
+        val orphanCovers = db.withTransaction {
             staleTracks.forEach { t ->
                 if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
                     runCatching { java.io.File(java.net.URI(t.path)).delete() }
@@ -608,13 +653,39 @@ class LibraryRepository(
             }
             staleAlbums.forEach { db.albumDao().deleteByServerId(it.serverId) }
             staleDownloads.forEach { db.downloadDao().delete(it.trackServerId, it.sourceId) }
-            db.playlistDao().deleteOrphanRows()
+            cleanupOrphanedTrackDataInTx()
+        }
+        deleteOrphanCoverFiles(orphanCovers)
+    }
+
+    private suspend fun cleanupOrphanedTrackDataInTx(): List<TrackArtOverrideEntity> {
+        db.playlistDao().deleteOrphanRows()
+        db.lyricsDao().deleteOrphanRows()
+        val orphanCovers = db.overrideDao().orphanTrackArts()
+        if (orphanCovers.isNotEmpty()) db.overrideDao().deleteOrphanTrackArtRows()
+        return orphanCovers
+    }
+
+    private fun deleteOrphanCoverFiles(orphanCovers: List<TrackArtOverrideEntity>) {
+        if (orphanCovers.isEmpty()) return
+        val coversDir = java.io.File(context.filesDir, "covers")
+        val canonicalPrefix = runCatching { coversDir.canonicalPath + java.io.File.separator }.getOrNull()
+        orphanCovers.forEach { row ->
+            runCatching {
+                val file = java.io.File(row.path)
+                if (canonicalPrefix == null || file.canonicalPath.startsWith(canonicalPrefix)) {
+                    file.delete()
+                }
+            }
         }
     }
 
     suspend fun syncLocal() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        // Preserve previously-read values (tag parsing is file I/O; only parse once per track).
+        if (!hasAudioPermission(context)) return@withContext
+        // Preserve previously-read values (tag parsing is file I/O; only parse once per track/modification).
         val known = db.trackDao().observeAll().first().associateBy { it.serverId }
+        val rgSp = context.getSharedPreferences("cadence_rg_scanned", android.content.Context.MODE_PRIVATE)
+        val rgEdits = mutableMapOf<String, String?>()
 
         val scanned = local.scan()
         val tracksByAlbum = scanned.groupBy { t ->
@@ -646,8 +717,15 @@ class LibraryRepository(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId
                 )
                 val prev = known[t.key]
-                val replayGainDb = prev?.replayGainDb
-                    ?: com.cadence.music.data.tags.ReplayGainReader.read(context, uri)
+                val stamp = replayGainStamp(t.sizeBytes, t.modifiedSec)
+                val cachedStamp = rgSp.getString(t.key, null)
+                val replayGainDb = if (shouldReadReplayGain(prev, cachedStamp, stamp)) {
+                    rgEdits[t.key] = stamp
+                    com.cadence.music.data.tags.ReplayGainReader.read(context, uri)
+                } else {
+                    if (cachedStamp == null) rgEdits[t.key] = stamp
+                    prev?.replayGainDb
+                }
                 val trackArtist = primaryArtist(t.artist)
                 TrackEntity(
                     id = prev?.id ?: 0,
@@ -660,7 +738,7 @@ class LibraryRepository(
                     albumNorm = albumNorm,
                     path = uri.toString(),
                     durationMs = t.durationMs,
-                    trackNumber = 0,
+                    trackNumber = t.trackNumber,
                     replayGainDb = replayGainDb,
                     albumMediaId = t.albumMediaId,
                     playCount = prev?.playCount ?: 0,
@@ -675,10 +753,17 @@ class LibraryRepository(
         // so a crash between insert and orphan-cleanup can't leave orphans.
         val scannedKeys = entities.map { it.serverId }.toSet()
         val removed = known.values.filter { it.sourceId == "local" && it.serverId !in scannedKeys }
-        db.withTransaction {
+        removed.forEach { rgEdits[it.serverId] = null }
+        val orphanCovers = db.withTransaction {
             db.trackDao().insertAll(entities)
             removed.forEach { db.trackDao().delete(it) }
-            if (removed.isNotEmpty()) db.playlistDao().deleteOrphanRows()
+            if (removed.isNotEmpty()) cleanupOrphanedTrackDataInTx() else emptyList()
+        }
+        deleteOrphanCoverFiles(orphanCovers)
+        if (rgEdits.isNotEmpty()) {
+            rgSp.edit {
+                rgEdits.forEach { (k, v) -> if (v == null) remove(k) else putString(k, v) }
+            }
         }
     }
 
@@ -706,80 +791,59 @@ class LibraryRepository(
             ServerType.TELEGRAM -> "telegram"
             ServerType.BALE -> "bale"
         }
-        val eff = effectiveEntry(entry)
-        var s = sourceFor(eff)
-        var remoteAlbums = runCatching { s.listAlbums() }.getOrNull()
-        if (remoteAlbums == null && !entry.secondaryUrl.isNullOrBlank()) {
-            val altUrl = if (eff.url == entry.url) entry.secondaryUrl else entry.url
-            val altSource = sourceFor(entry.copy(url = altUrl))
-            val altAlbums = runCatching { altSource.listAlbums() }.getOrNull()
-            if (altAlbums != null) {
-                markActiveUrl(entry.id, altUrl)
-                s = altSource
-                remoteAlbums = altAlbums
-            }
-        }
-        if (remoteAlbums == null) {
-            remoteAlbums = s.listAlbums()
-        }
+        val (s, remoteAlbums) = listAlbumsWithFailover(
+            entry = entry,
+            activeUrl = activeUrlFor(entry),
+            sourceFor = ::sourceFor,
+            onAdopted = { altUrl -> markActiveUrl(entry.id, altUrl) },
+        )
         val known = db.albumDao().bySource(sourceId)
             .filter { it.serverId.startsWith("${entry.id}:") }
             .associateBy { it.serverId }
 
         var fetchedAlbums = 0
         var fetchedTracks = 0
-        var done = 0
-        onProgress?.invoke(0, remoteAlbums.size)
-        val failedKeys = mutableListOf<Album>()
-        for (album in remoteAlbums) {
-            val nsAlbumKey = namespacedKey(entry.id, album.key)
-            val existing = known[nsAlbumKey]
-            if (albumUnchanged(existing, album.remoteCreated)) {
-                done++
-                onProgress?.invoke(done, remoteAlbums.size)
-                continue
+        val seenTrackServerIds = mutableSetOf<String>()
+        val candidateRemovedTracks = mutableListOf<TrackEntity>()
+        val albumError = syncAlbumsWithRetry(
+            source = s,
+            remoteAlbums = remoteAlbums,
+            isUnchanged = { album ->
+                val existing = known[namespacedKey(entry.id, album.key)]
+                albumUnchanged(existing, album.remoteCreated)
+            },
+            onAlbumTracks = { album, tracks ->
+                val existing = known[namespacedKey(entry.id, album.key)]
+                val (r, write) = storeAlbum(entry, sourceId, album, tracks, existing)
+                fetchedAlbums += r.albumsFetched
+                fetchedTracks += r.tracksFetched
+                seenTrackServerIds += write.seenServerIds
+                candidateRemovedTracks += write.removedTracks
+            },
+            onProgress = onProgress,
+        )
+        if (shouldPruneDeletedAlbums(sourceId)) {
+            pruneDeletedAlbums(entry, known.keys, remoteAlbums.map { namespacedKey(entry.id, it.key) }.toSet())
+            if (albumError == null) {
+                val trulyRemoved = candidateRemovedTracks.filter { it.serverId !in seenTrackServerIds }
+                if (trulyRemoved.isNotEmpty()) {
+                    val orphanCovers = db.withTransaction {
+                        trulyRemoved.forEach { t ->
+                            if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
+                                runCatching { java.io.File(java.net.URI(t.path)).delete() }
+                            }
+                            db.downloadDao().delete(t.serverId, t.sourceId)
+                            db.trackDao().delete(t)
+                        }
+                        cleanupOrphanedTrackDataInTx()
+                    }
+                    deleteOrphanCoverFiles(orphanCovers)
+                }
             }
-
-            // Fetch before writing: one bad album must not abort the whole sync,
-            // nor leave an album row with no tracks behind.
-            val tracks: List<Track>? = try {
-                fetchAlbumTracks(s, album.key)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                failedKeys.add(album)
-                done++
-                onProgress?.invoke(done, remoteAlbums.size)
-                continue
-            }
-            if (tracks == null) {
-                done++
-                onProgress?.invoke(done, remoteAlbums.size)
-                continue
-            }
-            val r = storeAlbum(entry, sourceId, album, tracks, existing)
-            fetchedAlbums += r.albumsFetched
-            fetchedTracks += r.tracksFetched
-            done++
-            onProgress?.invoke(done, remoteAlbums.size)
         }
-        // ONE retry pass over failed album keys, then give up.
-        for (album in failedKeys) {
-            val tracks = try {
-                fetchAlbumTracks(s, album.key)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                continue
-            } ?: continue
-            val r = storeAlbum(entry, sourceId, album, tracks, known[namespacedKey(entry.id, album.key)])
-            fetchedAlbums += r.albumsFetched
-            fetchedTracks += r.tracksFetched
-        }
-        pruneDeletedAlbums(entry, known.keys, remoteAlbums.map { namespacedKey(entry.id, it.key) }.toSet())
+        if (albumError != null) throw albumError
         return SyncResult(fetchedAlbums, fetchedTracks)
     }
-
-    private suspend fun fetchAlbumTracks(s: com.cadence.music.data.source.MusicSource, albumKey: String): List<Track>? =
-        s.albumTracksByKey(albumKey)
 
     private suspend fun storeAlbum(
         entry: ServerEntry,
@@ -787,72 +851,34 @@ class LibraryRepository(
         album: Album,
         tracks: List<Track>,
         existing: AlbumEntity?,
-    ): SyncResult {
+    ): Pair<SyncResult, MergedAlbumWrite> {
         val nsAlbumKey = namespacedKey(entry.id, album.key)
-        val existingTracks = db.trackDao().byAlbumKey(nsAlbumKey).associateBy { it.serverId }
-
-        val resolvedAlbumArtist = primaryArtist(
-            album.artist.ifBlank {
-                tracks.map { primaryArtist(it.artist) }
-                    .filter { it.isNotBlank() }
-                    .groupingBy { it }
-                    .eachCount()
-                    .maxByOrNull { it.value }
-                    ?.key ?: tracks.firstOrNull()?.artist.orEmpty()
-            }
+        val existingAlbumTracks = db.trackDao().byAlbumKey(nsAlbumKey)
+        val nsKeys = tracks.map { namespacedKey(entry.id, it.key) }.distinct()
+        val existingByServerId = nsKeys.chunked(500)
+            .flatMap { db.trackDao().bySourceAndServerIds(sourceId, it) }
+            .associateBy { it.serverId }
+        val write = mergeAlbumWrite(
+            entryId = entry.id,
+            sourceId = sourceId,
+            album = album,
+            tracks = tracks,
+            existingAlbum = existing,
+            existingAlbumTracks = existingAlbumTracks,
+            existingByServerId = existingByServerId,
         )
-        val albumTitle = album.title.ifBlank { tracks.firstOrNull()?.album.orEmpty() }
-        val albumNorm = albumNormKey(albumTitle, resolvedAlbumArtist)
-
-        val entities = tracks.map { t ->
-            val nsKey = namespacedKey(entry.id, t.key)
-            val prev = existingTracks[nsKey]
-            val trackArtist = primaryArtist(t.artist)
-            TrackEntity(
-                id = prev?.id ?: 0,
-                sourceId = sourceId,
-                serverId = nsKey,
-                title = t.title,
-                artistName = trackArtist.ifBlank { resolvedAlbumArtist },
-                artistRaw = t.artist,
-                albumName = t.album.ifBlank { albumTitle },
-                albumNorm = albumNorm,
-                albumKey = t.albumKey?.let { namespacedKey(entry.id, it) },
-                // Preserve the downloaded file: REPLACE would otherwise wipe it on re-sync.
-                path = prev?.path,
-                durationMs = t.durationMs,
-                trackNumber = 0,
-                genre = t.genre,
-                replayGainDb = prev?.replayGainDb,
-                albumMediaId = prev?.albumMediaId,
-                playCount = prev?.playCount ?: 0,
-                lastPlayed = prev?.lastPlayed,
-                // Server sources own the like flag (un-star on Navidrome's web UI
-                // must clear here); local/telegram/plex tracks keep the local flag
-                // because their worlds have no server truth to defer to.
-                starred = mergedStarred(sourceId, t.starred, prev?.starred ?: false),
-                sizeBytes = t.sizeBytes,
-            )
-        }
         db.withTransaction {
-            db.albumDao().upsert(
-                AlbumEntity(
-                    id = existing?.id ?: 0,
-                    sourceId = sourceId,
-                    serverId = nsAlbumKey,
-                    title = albumTitle.ifBlank { "Unknown" },
-                    artistName = resolvedAlbumArtist.ifBlank { album.artist },
-                    year = album.year,
-                    remoteCreated = album.remoteCreated,
-                )
-            )
-            if (entities.isNotEmpty()) db.trackDao().insertAll(entities)
-            val remoteKeys = tracks.map { namespacedKey(entry.id, it.key) }.toSet()
-            val removed = existingTracks.values.filter { it.serverId !in remoteKeys }
-            removed.forEach { db.trackDao().delete(it) }
-            if (removed.isNotEmpty()) db.playlistDao().deleteOrphanRows()
+            db.albumDao().upsert(write.album)
+            if (write.tracks.isNotEmpty()) db.trackDao().insertAll(write.tracks)
+            for ((oldId, newId) in write.relinkedIds) {
+                if (db.downloadDao().byTrack(sourceId, newId) == null) {
+                    db.downloadDao().renameTrack(oldId, newId, sourceId)
+                } else {
+                    db.downloadDao().delete(oldId, sourceId)
+                }
+            }
         }
-        return SyncResult(if (tracks.isNotEmpty()) 1 else 0, tracks.size)
+        return SyncResult(if (write.tracks.isNotEmpty()) 1 else 0, write.tracks.size) to write
     }
 
     /** Drops albums (and their tracks, files, download rows) deleted server-side. */
@@ -860,7 +886,7 @@ class LibraryRepository(
         val gone = knownKeys - remoteKeys
         if (gone.isEmpty()) return
         val staleTracks = gone.flatMap { db.trackDao().byAlbumKey(it) }
-        db.withTransaction {
+        val orphanCovers = db.withTransaction {
             staleTracks.forEach { t ->
                 if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
                     runCatching { java.io.File(java.net.URI(t.path)).delete() }
@@ -869,8 +895,9 @@ class LibraryRepository(
                 db.trackDao().delete(t)
             }
             gone.forEach { db.albumDao().deleteByServerId(it) }
-            db.playlistDao().deleteOrphanRows()
+            cleanupOrphanedTrackDataInTx()
         }
+        deleteOrphanCoverFiles(orphanCovers)
     }
 
     // ---- Playlists ----
@@ -1361,10 +1388,10 @@ class LibraryRepository(
                 put(MediaStore.Audio.Media.ARTIST, aRaw)
                 put(MediaStore.Audio.Media.ALBUM, al)
                 // Blank = leave the file's genre untouched (no genre column in the DB).
-                // The GENRE column only exists from Q; putting it pre-Q makes the whole
+                // The GENRE column only exists from R (API 30); putting it pre-R makes the whole
                 // update throw IllegalArgumentException, so on older APIs a non-blank
                 // genre simply isn't written (title/artist/album still save).
-                if (genre.isNotBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (genre.isNotBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     put(MediaStore.Audio.Media.GENRE, genre.trim())
                 }
             }
@@ -1383,8 +1410,9 @@ class LibraryRepository(
             true
         }
 
-    /** Genre tag of a local file (file-only; no DB column). Blank when unset. */
+    /** Genre tag of a local file (file-only; no DB column). Blank when unset or pre-R. */
     suspend fun readFileGenre(uri: Uri): String = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@withContext ""
         runCatching {
             context.contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.GENRE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0).orEmpty() else ""
@@ -1496,10 +1524,11 @@ class LibraryRepository(
             }
             return@withContext false
         }
-        db.withTransaction {
+        val orphanCovers = db.withTransaction {
             db.trackDao().delete(track)
-            db.playlistDao().deleteOrphanRows()
+            cleanupOrphanedTrackDataInTx()
         }
+        deleteOrphanCoverFiles(orphanCovers)
         true
     }
 
@@ -1627,3 +1656,204 @@ internal fun albumUnchanged(existing: AlbumEntity?, remoteToken: String?): Boole
 internal fun mergedStarred(sourceId: String, serverStarred: Boolean, prevStarred: Boolean): Boolean =
     if (sourceId == "local" || sourceId == "telegram" || sourceId == "plex" || sourceId == "bale") prevStarred
     else serverStarred
+
+enum class SyncOutcome { SUCCESS, TRANSIENT_ERROR, PERMANENT_ERROR }
+
+internal fun replayGainStamp(sizeBytes: Long, modifiedSec: Long): String = "$sizeBytes:$modifiedSec"
+
+internal fun shouldReadReplayGain(
+    prev: TrackEntity?,
+    cachedStamp: String?,
+    currentStamp: String,
+): Boolean {
+    if (prev == null) return true
+    if (prev.replayGainDb != null) return cachedStamp != null && cachedStamp != currentStamp
+    return cachedStamp != currentStamp
+}
+
+internal fun hasAudioPermission(context: android.content.Context): Boolean {
+    val perm = if (Build.VERSION.SDK_INT >= 33) {
+        android.Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        android.Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    return context.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
+}
+
+internal fun isTransientSyncError(t: Throwable): Boolean = when (t) {
+    is CancellationException -> false
+    is com.cadence.music.data.source.HttpStatusException -> t.code !in 400..404 && t.code != 410
+    is java.io.IOException -> true
+    else -> t.message?.contains("not ready", ignoreCase = true) == true
+}
+
+internal fun shouldPruneDeletedAlbums(sourceId: String): Boolean = sourceId != "bale"
+
+internal suspend fun listAlbumsWithFailover(
+    entry: ServerEntry,
+    activeUrl: String,
+    sourceFor: (ServerEntry) -> com.cadence.music.data.source.MusicSource,
+    onAdopted: (String) -> Unit,
+): Pair<com.cadence.music.data.source.MusicSource, List<Album>> {
+    val eff = if (entry.secondaryUrl.isNullOrBlank() || activeUrl == entry.url) entry else entry.copy(url = activeUrl)
+    val s = sourceFor(eff)
+    return try {
+        s to s.listAlbums()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        if (entry.secondaryUrl.isNullOrBlank()) throw e
+        val altUrl = if (eff.url == entry.url) entry.secondaryUrl else entry.url
+        val altSource = sourceFor(entry.copy(url = altUrl))
+        val altAlbums = altSource.listAlbums()
+        onAdopted(altUrl)
+        altSource to altAlbums
+    }
+}
+
+internal suspend fun syncAlbumsWithRetry(
+    source: com.cadence.music.data.source.MusicSource,
+    remoteAlbums: List<Album>,
+    isUnchanged: suspend (Album) -> Boolean,
+    onAlbumTracks: suspend (Album, List<Track>) -> Unit,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+): Throwable? {
+    var done = 0
+    onProgress?.invoke(0, remoteAlbums.size)
+    val failedKeys = mutableListOf<Album>()
+    for (album in remoteAlbums) {
+        if (isUnchanged(album)) {
+            done++
+            onProgress?.invoke(done, remoteAlbums.size)
+            continue
+        }
+        val tracks = try {
+            source.albumTracksByKey(album.key)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            failedKeys.add(album)
+            done++
+            onProgress?.invoke(done, remoteAlbums.size)
+            continue
+        }
+        onAlbumTracks(album, tracks)
+        done++
+        onProgress?.invoke(done, remoteAlbums.size)
+    }
+    var lastError: Throwable? = null
+    for (album in failedKeys) {
+        val tracks = try {
+            source.albumTracksByKey(album.key)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            lastError = e
+            continue
+        }
+        onAlbumTracks(album, tracks)
+    }
+    return lastError
+}
+
+internal data class MergedAlbumWrite(
+    val album: AlbumEntity,
+    val tracks: List<TrackEntity>,
+    val relinkedIds: List<Pair<String, String>>,
+    val removedTracks: List<TrackEntity>,
+    val seenServerIds: Set<String>,
+)
+
+internal fun mergeAlbumWrite(
+    entryId: String,
+    sourceId: String,
+    album: Album,
+    tracks: List<Track>,
+    existingAlbum: AlbumEntity?,
+    existingAlbumTracks: List<TrackEntity>,
+    existingByServerId: Map<String, TrackEntity>,
+): MergedAlbumWrite {
+    val nsAlbumKey = namespacedKey(entryId, album.key)
+    val dedupedTracks = tracks.distinctBy { it.key }
+    val resolvedAlbumArtist = primaryArtist(
+        album.artist.ifBlank {
+            dedupedTracks.map { primaryArtist(it.artist) }
+                .filter { it.isNotBlank() }
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key ?: dedupedTracks.firstOrNull()?.artist.orEmpty()
+        }
+    )
+    val albumTitle = album.title.ifBlank { dedupedTracks.firstOrNull()?.album.orEmpty() }
+    val albumNorm = albumNormKey(albumTitle, resolvedAlbumArtist)
+
+    val byAlbumServerId = existingAlbumTracks.associateBy { it.serverId }
+    val remoteKeys = dedupedTracks.map { namespacedKey(entryId, it.key) }.toSet()
+    val unmatchedInAlbum = existingAlbumTracks.filter {
+        it.serverId !in remoteKeys && !existingByServerId.containsKey(it.serverId)
+    }
+    val unmatchedByFp = mutableMapOf<String, ArrayDeque<TrackEntity>>()
+    for (old in unmatchedInAlbum) {
+        val fp = trackFingerprint(old.title, old.artistName, old.durationMs)
+        unmatchedByFp.getOrPut(fp) { ArrayDeque() }.addLast(old)
+    }
+    val claimedIds = mutableSetOf<Long>()
+    val relinkedIds = mutableListOf<Pair<String, String>>()
+
+    val entities = dedupedTracks.map { t ->
+        val nsKey = namespacedKey(entryId, t.key)
+        val trackArtist = primaryArtist(t.artist)
+        val effectiveArtist = trackArtist.ifBlank { resolvedAlbumArtist }
+        val exact = existingByServerId[nsKey] ?: byAlbumServerId[nsKey]
+        val prev = exact ?: run {
+            val fp = trackFingerprint(t.title, effectiveArtist, t.durationMs)
+            unmatchedByFp[fp]?.removeFirstOrNull()?.also { old ->
+                claimedIds += old.id
+                if (old.serverId != nsKey) relinkedIds += old.serverId to nsKey
+            }
+        }
+        TrackEntity(
+            id = prev?.id ?: 0,
+            sourceId = sourceId,
+            serverId = nsKey,
+            title = t.title,
+            artistName = effectiveArtist,
+            artistRaw = t.artist,
+            albumName = t.album.ifBlank { albumTitle },
+            albumNorm = albumNorm,
+            albumKey = t.albumKey?.let { namespacedKey(entryId, it) } ?: nsAlbumKey,
+            // Preserve the downloaded file: REPLACE would otherwise wipe it on re-sync.
+            path = prev?.path,
+            durationMs = t.durationMs,
+            trackNumber = t.trackNumber,
+            genre = t.genre,
+            replayGainDb = prev?.replayGainDb,
+            albumMediaId = prev?.albumMediaId,
+            playCount = prev?.playCount ?: 0,
+            lastPlayed = prev?.lastPlayed,
+            // Server sources own the like flag (un-star on Navidrome's web UI
+            // must clear here); local/telegram/plex/bale tracks keep the local flag
+            // because their worlds have no server truth to defer to.
+            starred = mergedStarred(sourceId, t.starred, prev?.starred ?: false),
+            sizeBytes = t.sizeBytes,
+        )
+    }
+    val albumEntity = AlbumEntity(
+        id = existingAlbum?.id ?: 0,
+        sourceId = sourceId,
+        serverId = nsAlbumKey,
+        title = albumTitle.ifBlank { "Unknown" },
+        artistName = resolvedAlbumArtist.ifBlank { album.artist },
+        year = album.year,
+        remoteCreated = album.remoteCreated,
+    )
+    // Bale getUpdates rolls forward over a 100-update window, so tracks absent
+    // from the latest window must stay in the album (append/merge).
+    val removedTracks = if (sourceId == "bale") emptyList()
+    else unmatchedInAlbum.filter { it.id !in claimedIds }
+    return MergedAlbumWrite(
+        album = albumEntity,
+        tracks = entities,
+        relinkedIds = relinkedIds,
+        removedTracks = removedTracks,
+        seenServerIds = remoteKeys,
+    )
+}
