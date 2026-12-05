@@ -11,18 +11,23 @@ plugins {
 }
 
 // Apply proprietary Firebase/Google Services plugins only when building github
-// flavor (directly or via aggregate assemble/bundle/install tasks), keeping
-// F-Droid scans and builds free of google-services.json requirements.
+// flavor (directly or via aggregate assemble/bundle/install/lint/test/check tasks),
+// keeping F-Droid scans and builds free of google-services.json requirements.
 val requestedTasks = gradle.startParameter.taskNames
 val wantsGithub = requestedTasks.any { it.contains("github", ignoreCase = true) } ||
     (requestedTasks.none { it.contains("fdroid", ignoreCase = true) } &&
         requestedTasks.any { name ->
             val leaf = name.substringAfterLast(':')
-            leaf.startsWith("assemble") || leaf.startsWith("bundle") || leaf.startsWith("install")
+            leaf.startsWith("assemble") || leaf.startsWith("bundle") ||
+                leaf.startsWith("install") || leaf.startsWith("lint") ||
+                leaf.startsWith("test") || leaf == "check"
         })
 if (wantsGithub) {
     apply(plugin = libs.plugins.google.services.get().pluginId)
     apply(plugin = libs.plugins.firebase.crashlytics.get().pluginId)
+    tasks.matching { it.name == "lint" }.configureEach {
+        dependsOn("lintGithubDebug")
+    }
 }
 
 // Monotonic version code from commit count (+100 so it always exceeds the

@@ -276,7 +276,7 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 // Downgrade-only destructive fallback: missing upgrade migrations
                 // crash loudly instead of silently wiping user libraries.
-                .fallbackToDestructiveMigrationOnDowngrade()
+                .fallbackToDestructiveMigrationOnDowngrade(true)
                 .build()
     }
 }
