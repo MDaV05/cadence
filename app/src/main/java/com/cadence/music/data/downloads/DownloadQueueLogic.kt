@@ -1,6 +1,11 @@
 package com.cadence.music.data.downloads
 
+import androidx.work.ExistingWorkPolicy
 import com.cadence.music.data.db.DownloadEntity
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Byte-weighted snapshot of the active download scope.
@@ -114,3 +119,77 @@ internal fun queuedMoveWrites(
 
 private fun sameOrderKey(a: DownloadEntity, b: DownloadEntity): Boolean =
     a.priority == b.priority && a.enqueuedAt == b.enqueuedAt
+
+/** Pre-v18 rows have `transcode == null` and represent `"raw"` original downloads. */
+internal fun isSameDownloadFormat(priorTranscode: String?, requestedFormat: String): Boolean =
+    priorTranscode == requestedFormat || (priorTranscode == null && requestedFormat == "raw")
+
+/**
+ * Returns `null` when no queued rows remain, `0` when at least one queued row is
+ * immediately eligible (`nextAttemptAt <= now`), or the positive millis until the
+ * earliest backoff-gated row becomes eligible.
+ */
+internal fun nextRetryDelayMillis(queued: List<DownloadEntity>, now: Long): Long? {
+    if (queued.isEmpty()) return null
+    val earliest = queued.minOf { it.nextAttemptAt }
+    return (earliest - now).coerceAtLeast(0L)
+}
+
+/**
+ * Chooses WorkManager policy for [DownloadScheduler.start]:
+ * - `replace = true` or idle (`!isDraining`): `REPLACE` so priority-1 taps clear any
+ *   stale/backed-off work and start immediately.
+ * - `replace = false` while actively draining: `APPEND_OR_REPLACE` so the current
+ *   track finishes uninterrupted and a follow-up check catches late inserts.
+ */
+internal fun workPolicyForStart(replace: Boolean, isDraining: Boolean): ExistingWorkPolicy =
+    if (replace || !isDraining) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
+
+/**
+ * Single-drain lock that handles `REPLACE` overlap cleanly: a replacement worker waits
+ * briefly for an unwinding predecessor to unlock; if the predecessor takes longer, the
+ * waiter asks the holder to reschedule on release so queued rows are never stranded.
+ */
+internal class DrainLock(
+    private val waitTimeoutMs: Long = 5_000L,
+    private val pollStepMs: Long = 25L,
+) {
+    private val mutex = Mutex()
+    private val rescheduleOnRelease = AtomicBoolean(false)
+    private val waiters = AtomicInteger(0)
+
+    val isHeld: Boolean get() = mutex.isLocked
+    val hasWaiters: Boolean get() = waiters.get() > 0
+
+    suspend fun acquireOrRequestReschedule(): Boolean {
+        if (mutex.tryLock()) {
+            rescheduleOnRelease.set(false)
+            return true
+        }
+        waiters.incrementAndGet()
+        try {
+            val deadline = System.currentTimeMillis() + waitTimeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                delay(pollStepMs)
+                if (mutex.tryLock()) {
+                    rescheduleOnRelease.set(false)
+                    return true
+                }
+            }
+            rescheduleOnRelease.set(true)
+            if (mutex.tryLock()) {
+                rescheduleOnRelease.set(false)
+                return true
+            }
+            return false
+        } finally {
+            waiters.decrementAndGet()
+        }
+    }
+
+    /** Releases the drain lock and returns `true` if a timed-out waiter requested reschedule. */
+    fun release(): Boolean {
+        mutex.unlock()
+        return rescheduleOnRelease.getAndSet(false)
+    }
+}

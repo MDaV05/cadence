@@ -3,6 +3,7 @@ package com.cadence.music.data.downloads
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
@@ -12,9 +13,10 @@ import com.cadence.music.data.db.DownloadEntity
 import com.cadence.music.data.db.TrackEntity
 import com.cadence.music.data.source.sameOrigin
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -22,7 +24,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 // Storage guard rails: refuse to start a write unless filesDir has the announced
 // size plus headroom (or a flat floor when the server hides Content-Length).
@@ -44,7 +46,7 @@ private class DownloadCancelled : Exception()
 /** The user paused the queue. Keep the partial; it will resume later. */
 private class DownloadPaused : Exception()
 
-private enum class Outcome { CONTINUE, RETRY, STOP }
+private enum class Outcome { CONTINUE, STOP }
 
 /**
  * Drains the persistent queue one track at a time. The row is the source of
@@ -54,19 +56,18 @@ private enum class Outcome { CONTINUE, RETRY, STOP }
 class DownloadWorker(context: Context, params: WorkerParameters) :
     CoroutineWorker(context, params) {
 
-    /** Batches whose rows settled (done or failed) during this drain run. */
-    private val settledBatches = mutableSetOf<Long>()
-
     override suspend fun doWork(): Result {
         val app = applicationContext as CadenceApp
         val prefs = app.container.prefs
         if (prefs.downloadsPaused) return Result.success()
-        // Legacy work requests from the old per-track chain may overlap this
-        // queue after an upgrade. One drain loop is enough.
-        if (!draining.compareAndSet(false, true)) return Result.success()
+        // Overlapping legacy work or REPLACE calls wait briefly for the active
+        // drain to release, requesting reschedule if it is still unwinding.
+        if (!drainLock.acquireOrRequestReschedule()) return Result.success()
+        val startGeneration = DownloadScheduler.generation()
         val db = app.container.database
+        val dir = File(applicationContext.filesDir, "downloads").apply { mkdirs() }
         return try {
-            requeueInterrupted(db)
+            requeueInterrupted(db, dir)
             while (!isStopped) {
                 if (prefs.downloadsPaused || pauseRequested) return Result.success()
                 // Wi-Fi-only and its one-shot overrides (spec D2) decide this
@@ -78,17 +79,23 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                 }
                 val row = db.downloadDao().nextQueued(System.currentTimeMillis())
                 if (row == null) {
-                    // Null is not proof the queue is empty: rows waiting out
-                    // their retry backoff (spec D5) are still queued but not
-                    // yet due. Hand control back to WorkManager — its retry
-                    // brings the drain back after the wait — instead of
-                    // reporting a drain that has not happened.
-                    if (db.downloadDao().queuedCount() > 0) return Result.retry()
-                    // The queue drained: the one-shot network overrides have
-                    // served their purpose (spec D2), so the next wait starts clean.
-                    prefs.allowMeteredOnce = false
-                    prefs.waitWifiOnce = false
-                    reportCompletion(db)
+                    val delayMs = nextRetryDelayMillis(
+                        db.downloadDao().byStatus(DownloadStatus.QUEUED),
+                        System.currentTimeMillis(),
+                    )
+                    if (delayMs == null) {
+                        // The queue drained: the one-shot network overrides have
+                        // served their purpose (spec D2), so the next wait starts clean.
+                        prefs.allowMeteredOnce = false
+                        prefs.waitWifiOnce = false
+                        reportCompletion(db)
+                        DownloadNotifications.cancel(applicationContext)
+                        return Result.success()
+                    }
+                    if (delayMs == 0L) continue
+                    // Only backoff-gated rows remain: wake up at earliest nextAttemptAt
+                    // without burning WorkManager runAttemptCount every 15s.
+                    DownloadScheduler.scheduleRetry(applicationContext, prefs, delayMs)
                     DownloadNotifications.cancel(applicationContext)
                     return Result.success()
                 }
@@ -97,17 +104,19 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                     db.downloadDao().delete(row.trackServerId, row.sourceId)
                     continue
                 }
-                when (downloadOne(app, track)) {
+                when (downloadOne(app, track, dir)) {
                     Outcome.CONTINUE -> Unit
-                    Outcome.RETRY -> return Result.retry()
                     Outcome.STOP -> return Result.success()
                 }
                 // Pacing between tracks (spec D6): telegram/bale sources get a
-                // full second, everything else 250 ms — only when another row
-                // is actually waiting.
-                if (db.downloadDao().queuedCount() > 0) delay(pacingMillis(track.sourceId))
+                // full second, everything else 250 ms — only when another track
+                // is eligible right now.
+                if (db.downloadDao().nextQueued(System.currentTimeMillis()) != null) {
+                    delay(pacingMillis(track.sourceId))
+                }
             }
-            Result.success()
+            if (isStopped && !prefs.downloadsPaused && !pauseRequested) Result.retry()
+            else Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -115,18 +124,41 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             // the queue alive for the next run instead of losing it.
             Result.retry()
         } finally {
-            draining.set(false)
+            val rescheduleRequested = drainLock.release()
+            val stoppedWithoutSchedule = isStopped && DownloadScheduler.generation() == startGeneration
+            if ((rescheduleRequested || stoppedWithoutSchedule) && !prefs.downloadsPaused && !pauseRequested) {
+                withContext(NonCancellable) {
+                    val delayMs = runCatching {
+                        nextRetryDelayMillis(
+                            db.downloadDao().byStatus(DownloadStatus.QUEUED),
+                            System.currentTimeMillis(),
+                        )
+                    }.getOrNull()
+                    when {
+                        delayMs == 0L -> DownloadScheduler.start(applicationContext, prefs)
+                        delayMs != null && delayMs > 0L ->
+                            DownloadScheduler.scheduleRetry(applicationContext, prefs, delayMs)
+                    }
+                }
+            }
         }
     }
 
     /**
      * Rows left "running" by a killed process would otherwise never be picked
-     * up again. An active track is skipped so two workers can never reset each
-     * other mid-flight.
+     * up again. Orphaned rows whose track disappeared are deleted outright;
+     * active tracks in this process are skipped so two workers never collide.
      */
-    private suspend fun requeueInterrupted(db: AppDatabase) {
+    private suspend fun requeueInterrupted(db: AppDatabase, dir: File) {
         for (row in db.downloadDao().byStatus(DownloadStatus.RUNNING)) {
-            val track = db.trackDao().byServerId(row.trackServerId) ?: continue
+            val track = db.trackDao().byServerId(row.trackServerId)
+            if (track == null || track.sourceId != row.sourceId) {
+                db.downloadDao().delete(row.trackServerId, row.sourceId)
+                val base = downloadBaseName(row.sourceId, row.trackServerId)
+                runCatching { File(dir, "$base.part").delete() }
+                runCatching { File(dir, "$base.part.meta").delete() }
+                continue
+            }
             if (isActive(track.id)) continue
             db.downloadDao().update(
                 row.trackServerId,
@@ -140,7 +172,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         }
     }
 
-    private suspend fun downloadOne(app: CadenceApp, track: TrackEntity): Outcome {
+    private suspend fun downloadOne(app: CadenceApp, track: TrackEntity, dir: File): Outcome {
         if (!activeTracks.add(track.id)) return Outcome.CONTINUE
         return try {
             val current = app.container.database.downloadDao()
@@ -153,7 +185,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             // track; whoever signalled owns deleting its row.
             if (cancelRequests.remove(track.id)) return Outcome.CONTINUE
             if (current.status != DownloadStatus.QUEUED) return Outcome.CONTINUE
-            download(app, track, current)
+            download(app, track, current, dir)
         } catch (_: DownloadCancelled) {
             Outcome.CONTINUE
         } catch (_: DownloadPaused) {
@@ -164,13 +196,17 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         }
     }
 
-    private suspend fun download(app: CadenceApp, track: TrackEntity, prior: DownloadEntity): Outcome {
+    private suspend fun download(
+        app: CadenceApp,
+        track: TrackEntity,
+        prior: DownloadEntity,
+        dir: File,
+    ): Outcome {
         val db = app.container.database
         val prefs = app.container.prefs
         val trackId = track.id
         val format = prefs.downloadFormat
 
-        val dir = File(applicationContext.filesDir, "downloads").apply { mkdirs() }
         val base = downloadBaseName(track.sourceId, track.serverId)
         val tmp = File(dir, "$base.part")
         // ETag/Last-Modified of the partial, so a resumed Range request can be
@@ -185,19 +221,15 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         // Reuse a playable file in the requested format. This also adopts a file
         // whose download row was lost, and replaces a row that was wrongly "done".
         val currentIssue = current?.let(::audioFileIssue)
-        // Pre-transcode rows have a null transcode; they hold the original file.
-        val sameFormat = prior.transcode == format ||
-            (prior.transcode == null && format == "raw")
+        val sameFormat = isSameDownloadFormat(prior.transcode, format)
         if (current != null && currentIssue == null && sameFormat) {
             db.trackDao().setPath(trackId, Uri.fromFile(current).toString())
-            db.downloadDao().update(
+            db.downloadDao().updateCompletedDownload(
                 track.serverId,
                 track.sourceId,
-                DownloadStatus.DONE,
                 current.length(),
                 current.length(),
-                null,
-                0,
+                format,
             )
             settledBatches.add(prior.batchId)
             return Outcome.CONTINUE
@@ -212,15 +244,16 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
 
         val url = app.container.library.downloadUrlFor(track.serverId, format, prefs.downloadBitrate)
             ?: return markFailed(
-                db, track, prior, "server is not configured", retryable = false, clearPath = false,
+                db, track, prior, "server is not configured", clearPath = false,
             )
 
-        // A format switch must not reuse the old container as "done".
-        if (prior.transcode != format) {
+        // A format switch must not reuse the old container as "done" or old partial.
+        if (!sameFormat) {
             current?.let { runCatching { it.delete() } }
             current = null
             db.trackDao().setPath(trackId, null)
             discardPartial()
+            db.downloadDao().updateTranscode(track.serverId, track.sourceId, format)
         }
         // A partial that is actually a JSON/HTML error page can never be resumed.
         if (tmp.exists() && looksLikeErrorBody(tmp)) discardPartial()
@@ -247,6 +280,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         enterForeground(db)
 
         suspend fun reportProgress(force: Boolean = false) {
+            if (pauseRequested || isStopped) return
             if (force || done - lastReported >= PROGRESS_STEP_BYTES) {
                 lastReported = done
                 // A relink can move this row to a new server id mid-flight, so a
@@ -265,8 +299,12 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         }
         reportProgress(force = true)
 
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { activeConn.get()?.disconnect() }
+        }
         try {
-            val conn = openFollowingRedirects(url, done, validator)
+            val conn = openFollowingRedirects(url, done, validator, activeConn)
             try {
                 val code = conn.responseCode
                 when {
@@ -293,6 +331,24 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                         }
                     }
                     code == 416 -> {
+                        val completed416 = complete416Total(
+                            conn.getHeaderField("Content-Range"), total, tmp,
+                        )
+                        if (completed416 != null) {
+                            return finalizeAudioFile(
+                                db = db,
+                                trackId = trackId,
+                                prior = prior,
+                                format = format,
+                                dir = dir,
+                                base = base,
+                                tmp = tmp,
+                                meta = meta,
+                                current = current,
+                                contentType = null,
+                                contentDisposition = null,
+                            )
+                        }
                         // Stale/unsatisfiable range (file changed server-side): drop the
                         // partial and let the next attempt start clean.
                         discardPartial()
@@ -334,70 +390,30 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                     throw DownloadRetryable("truncated: $done of $total bytes")
                 }
 
-                // The whole point: no response body becomes a track until it
-                // proves it is audio rather than a Subsonic error page.
-                val head = readHead(tmp, DOWNLOAD_SNIFF_BYTES)
-                    ?: throw DownloadRetryable("could not read downloaded file")
-                when (val verdict = classifyDownloadPayload(
-                    conn.contentType, conn.getHeaderField("Content-Disposition"), head, tmp.length(),
-                )) {
-                    is PayloadVerdict.Audio -> {
-                        // A sync may have relinked this track to a new server
-                        // id while the bytes were in flight. Store the file
-                        // and row under the current ids, never the old ones.
-                        val latest = db.trackDao().byId(trackId)
-                        if (latest == null) {
-                            discardPartial()
-                            current?.let { runCatching { it.delete() } }
-                            return Outcome.CONTINUE
-                        }
-                        val outBase = downloadBaseName(latest.sourceId, latest.serverId)
-                        val out = File(dir, "$outBase.${verdict.extension}")
-                        if (current != null && current.absolutePath != out.absolutePath) {
-                            runCatching { current.delete() }
-                        }
-                        if (out.exists()) runCatching { out.delete() }
-                        if (!tmp.renameTo(out)) throw DownloadRetryable("could not finalize file")
-                        runCatching { meta.delete() }
-                        // Sweep a legacy ".audio" / old-server-id sibling so
-                        // only one copy of this track stays on disk.
-                        dir.listFiles()?.filter {
-                            (it.name.startsWith("$outBase.") || it.name.startsWith("$base.")) &&
-                                it.name != out.name && !it.name.endsWith(".part") &&
-                                !it.name.endsWith(".meta")
-                        }?.forEach { runCatching { it.delete() } }
-                        val stored = db.downloadDao().update(
-                            latest.serverId,
-                            latest.sourceId,
-                            DownloadStatus.DONE,
-                            out.length(),
-                            out.length(),
-                            null,
-                            0,
-                        )
-                        if (stored == 0) {
-                            // The user cancelled while the final bytes were landing.
-                            runCatching { out.delete() }
-                            db.trackDao().setPath(latest.id, null)
-                            return Outcome.CONTINUE
-                        }
-                        db.trackDao().setPath(latest.id, Uri.fromFile(out).toString())
-                        settledBatches.add(prior.batchId)
-                        return Outcome.CONTINUE
-                    }
-                    is PayloadVerdict.Rejected -> {
-                        throw DownloadRejected(verdict.message, staleId = verdict.staleId)
-                    }
-                }
+                return finalizeAudioFile(
+                    db = db,
+                    trackId = trackId,
+                    prior = prior,
+                    format = format,
+                    dir = dir,
+                    base = base,
+                    tmp = tmp,
+                    meta = meta,
+                    current = current,
+                    contentType = conn.contentType,
+                    contentDisposition = conn.getHeaderField("Content-Disposition"),
+                )
             } finally {
-                conn.disconnect()
+                runCatching { conn.disconnect() }
             }
         } catch (e: DownloadCancelled) {
             discardPartial()
             current?.let { runCatching { it.delete() } }
             throw e
         } catch (e: DownloadPaused) {
-            markQueued(db, track, done, total, attempts)
+            withContext(NonCancellable) {
+                markQueued(db, track, done, total, attempts)
+            }
             throw e
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
@@ -413,14 +429,17 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             }
             return markFailed(
                 db, latest, prior, e.message ?: "download rejected",
-                retryable = false, clearPath = true, doneBytes = done, totalBytes = total,
+                clearPath = true, totalBytes = total,
             )
         } catch (e: Exception) {
-            val latest = db.trackDao().byId(trackId) ?: track
             if (isStopped || pauseRequested) {
-                markQueued(db, latest, done, total, attempts)
+                withContext(NonCancellable) {
+                    val latest = runCatching { db.trackDao().byId(trackId) }.getOrNull() ?: track
+                    markQueued(db, latest, done, total, attempts)
+                }
                 return Outcome.STOP
             }
+            val latest = db.trackDao().byId(trackId) ?: track
             attempts += 1
             val retryable = e is DownloadRetryable || e is IOException
             // A raw connection failure (unknown host, refused, timeout) can mean
@@ -437,22 +456,82 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             }
             if (willRetry) {
                 // Per-row backoff (spec D5): the row stays QUEUED with its
-                // error message and becomes eligible again only after the
-                // wait; attempts were already incremented above. Only the
-                // final attempt marks FAILED.
+                // error message and becomes eligible again only after the wait;
+                // the drain loop skips this row and keeps draining healthy tracks.
                 db.downloadDao().update(
                     latest.serverId, latest.sourceId, DownloadStatus.QUEUED,
                     done, total, e.message ?: "retrying", attempts,
                     nextAttemptAt = System.currentTimeMillis() + backoffMillis(attempts.toLong()),
                 )
-                return Outcome.RETRY
+                return Outcome.CONTINUE
             }
             return markFailed(
                 db, latest, prior, e.message ?: "download failed",
-                retryable = false, clearPath = true, doneBytes = done, totalBytes = total,
-                attempts = attempts,
+                clearPath = true, totalBytes = total, attempts = attempts,
             )
+        } finally {
+            cancelHook?.dispose()
         }
+    }
+
+    private suspend fun finalizeAudioFile(
+        db: AppDatabase,
+        trackId: Long,
+        prior: DownloadEntity,
+        format: String,
+        dir: File,
+        base: String,
+        tmp: File,
+        meta: File,
+        current: File?,
+        contentType: String?,
+        contentDisposition: String?,
+    ): Outcome {
+        if (cancelRequests.contains(trackId)) throw DownloadCancelled()
+        if (pauseRequested) throw DownloadPaused()
+        // No response body becomes a track until it proves it is audio rather than an error page.
+        val head = readHead(tmp, DOWNLOAD_SNIFF_BYTES)
+            ?: throw DownloadRetryable("could not read downloaded file")
+        val verdict = classifyDownloadPayload(contentType, contentDisposition, head, tmp.length())
+        if (verdict is PayloadVerdict.Rejected) {
+            throw DownloadRejected(verdict.message, staleId = verdict.staleId)
+        }
+        val audio = verdict as PayloadVerdict.Audio
+        // A sync may have relinked this track to a new server id while bytes were in flight.
+        val latest = db.trackDao().byId(trackId)
+        if (latest == null) {
+            runCatching { tmp.delete() }
+            runCatching { meta.delete() }
+            current?.let { runCatching { it.delete() } }
+            return Outcome.CONTINUE
+        }
+        val outBase = downloadBaseName(latest.sourceId, latest.serverId)
+        val out = File(dir, "$outBase.${audio.extension}")
+        if (current != null && current.absolutePath != out.absolutePath) {
+            runCatching { current.delete() }
+        }
+        if (out.exists()) runCatching { out.delete() }
+        if (!tmp.renameTo(out)) throw DownloadRetryable("could not finalize file")
+        runCatching { meta.delete() }
+        dir.listFiles()?.filter {
+            isAudioSiblingForBases(it.name, out.name, outBase, base)
+        }?.forEach { runCatching { it.delete() } }
+        val stored = db.downloadDao().updateCompletedDownload(
+            latest.serverId,
+            latest.sourceId,
+            out.length(),
+            out.length(),
+            format,
+        )
+        if (stored == 0) {
+            // The user cancelled while the final bytes were landing.
+            runCatching { out.delete() }
+            db.trackDao().setPath(latest.id, null)
+            return Outcome.CONTINUE
+        }
+        db.trackDao().setPath(latest.id, Uri.fromFile(out).toString())
+        settledBatches.add(prior.batchId)
+        return Outcome.CONTINUE
     }
 
     private suspend fun markFailed(
@@ -460,22 +539,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         track: TrackEntity,
         prior: DownloadEntity,
         message: String,
-        retryable: Boolean,
         clearPath: Boolean = true,
-        doneBytes: Long = 0L,
         totalBytes: Long = prior.totalBytes,
         attempts: Int = prior.attempts,
     ): Outcome {
         // Re-read once more: a relink can land between the caller's lookup and
         // this write, and a row under the old server id would be an orphan.
         val latest = runCatching { db.trackDao().byId(track.id) }.getOrNull() ?: track
-        if (retryable) {
-            db.downloadDao().update(
-                latest.serverId, latest.sourceId, DownloadStatus.QUEUED,
-                doneBytes, totalBytes, message, attempts,
-            )
-            return Outcome.RETRY
-        }
         if (clearPath) runCatching { db.trackDao().setPath(latest.id, null) }
         db.downloadDao().update(
             latest.serverId, latest.sourceId, DownloadStatus.FAILED,
@@ -509,14 +579,21 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
      * a plain notification keeps the progress visible instead.
      */
     private suspend fun enterForeground(db: AppDatabase) {
+        if (pauseRequested || isStopped) return
+        DownloadNotifications.cancelPaused(applicationContext)
         val p = downloadScopeProgress(db)
-        val info = ForegroundInfo(
-            DownloadNotifications.NOTIFICATION_ID_PROGRESS,
-            DownloadNotifications.progressNotification(
-                applicationContext, p.doneCount, p.totalCount, p.bytesDone, p.bytesTotal, paused = false,
-            ),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        val notification = DownloadNotifications.progressNotification(
+            applicationContext, p.doneCount, p.totalCount, p.bytesDone, p.bytesTotal, paused = false,
         )
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                DownloadNotifications.NOTIFICATION_ID_PROGRESS,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            ForegroundInfo(DownloadNotifications.NOTIFICATION_ID_PROGRESS, notification)
+        }
         try {
             setForeground(info)
         } catch (_: Exception) {
@@ -534,8 +611,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
      */
     private suspend fun reportCompletion(db: AppDatabase) {
         if (settledBatches.isEmpty()) return
-        val done = db.downloadDao().byStatus(DownloadStatus.DONE).filter { it.batchId in settledBatches }
-        val failed = db.downloadDao().byStatus(DownloadStatus.FAILED).filter { it.batchId in settledBatches }
+        val snapshot = settledBatches.toSet()
+        val done = db.downloadDao().byStatus(DownloadStatus.DONE).filter { it.batchId in snapshot }
+        val failed = db.downloadDao().byStatus(DownloadStatus.FAILED).filter { it.batchId in snapshot }
+        settledBatches.removeAll(snapshot)
         if (done.isEmpty() && failed.isEmpty()) return
         DownloadNotifications.showComplete(
             applicationContext,
@@ -555,11 +634,19 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
      * download URL carries u/t/s credentials in its query, so a cross-host
      * redirect must be refused rather than followed (R3-07 parity).
      */
-    private fun openFollowingRedirects(url: String, rangeStart: Long, validator: String?): HttpURLConnection {
+    private fun openFollowingRedirects(
+        url: String,
+        rangeStart: Long,
+        validator: String?,
+        activeConn: AtomicReference<HttpURLConnection?>,
+    ): HttpURLConnection {
         var current = URL(url)
         var hops = 0
         while (true) {
+            if (pauseRequested) throw DownloadPaused()
+            if (isStopped) throw CancellationException("download worker stopped")
             val conn = current.openConnection() as HttpURLConnection
+            activeConn.set(conn)
             conn.connectTimeout = 15_000
             conn.readTimeout = 30_000
             conn.instanceFollowRedirects = false
@@ -575,7 +662,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             val code = conn.responseCode
             if (code in 300..399) {
                 val location = conn.getHeaderField("Location")
-                conn.disconnect()
+                runCatching { conn.disconnect() }
                 if (location == null || hops >= MAX_REDIRECTS) {
                     throw DownloadRejected("bad redirect")
                 }
@@ -590,12 +677,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
             return conn
         }
     }
-
-    private fun contentRangeStart(header: String?): Long? =
-        header?.let { Regex("""bytes\s+(\d+)-""").find(it)?.groupValues?.get(1)?.toLongOrNull() }
-
-    private fun contentRangeTotal(header: String?): Long? =
-        header?.let { Regex("""bytes\s+\d+-\d+/(\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() }
 
     /** Stores the strongest validator the server sent for a resumable partial. */
     private fun writeValidator(meta: File, conn: HttpURLConnection, fullResponse: Boolean) {
@@ -622,11 +703,16 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         /** Tracks the user removed while their bytes were in flight. */
         private val cancelRequests = ConcurrentHashMap.newKeySet<Long>()
 
-        /** One drain loop per process; legacy work requests become no-ops. */
-        private val draining = AtomicBoolean(false)
+        /** Batches whose rows settled across runs until the queue drains. */
+        private val settledBatches = ConcurrentHashMap.newKeySet<Long>()
+
+        /** One drain loop per process; coordinates REPLACE overlap cleanly. */
+        private val drainLock = DrainLock()
 
         @Volatile
         private var pauseRequested = false
+
+        internal val isDraining: Boolean get() = drainLock.isHeld
 
         /** True while this track's worker is writing its file in this process. */
         internal fun isActive(trackRowId: Long): Boolean = activeTracks.contains(trackRowId)

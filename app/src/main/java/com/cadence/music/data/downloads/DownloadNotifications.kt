@@ -1,5 +1,6 @@
 package com.cadence.music.data.downloads
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,8 +8,11 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.cadence.music.CadenceApp
 import com.cadence.music.MainActivity
 import com.cadence.music.data.db.AppDatabase
@@ -31,6 +35,7 @@ object DownloadNotifications {
 
     const val NOTIFICATION_ID_PROGRESS = 41
     private const val NOTIFICATION_ID_COMPLETE = 42
+    internal const val NOTIFICATION_ID_PAUSED = 43
     private const val REQUEST_OPEN_DOWNLOADS = 1
 
     const val ACTION_PAUSE = "com.cadence.music.action.DOWNLOAD_PAUSE"
@@ -47,7 +52,7 @@ object DownloadNotifications {
         )
     }
 
-    /** Posts/refreshes the progress notice; the same body backs the foreground service. */
+    /** Posts/refreshes the progress notice; paused state uses its own ID to avoid stopForeground(REMOVE) races. */
     fun showProgress(
         context: Context,
         done: Int,
@@ -56,14 +61,26 @@ object DownloadNotifications {
         bytesTotal: Long,
         paused: Boolean,
     ) {
+        if (!paused) cancelPaused(context)
+        postNotification(
+            context,
+            progressNotificationId(paused),
+            progressNotification(context, done, total, bytesDone, bytesTotal, paused),
+        )
+    }
+
+    private fun postNotification(context: Context, id: Int, notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
-        runCatching {
-            nm.notify(
-                NOTIFICATION_ID_PROGRESS,
-                progressNotification(context, done, total, bytesDone, bytesTotal, paused),
-            )
-        }
+        runCatching { nm.notify(id, notification) }
     }
 
     /** Builds the progress notice; also the body handed to worker.setForeground. */
@@ -108,8 +125,6 @@ object DownloadNotifications {
      * "$count of $total tracks · $failed failed" when some did not make it).
      */
     fun showComplete(context: Context, title: String, count: Int, bytes: Long, failed: Int = 0) {
-        val nm = NotificationManagerCompat.from(context)
-        if (!nm.areNotificationsEnabled()) return
         val text = when {
             failed > 0 && count > 0 -> "$count of ${count + failed} tracks · $failed failed"
             failed > 0 -> "$failed track${if (failed == 1) "" else "s"} failed"
@@ -117,23 +132,30 @@ object DownloadNotifications {
             bytes > 0 -> "$count track${if (count == 1) "" else "s"} · ${formatBytes(bytes)}"
             else -> "$count track${if (count == 1) "" else "s"}"
         }
+        postNotification(
+            context,
+            NOTIFICATION_ID_COMPLETE,
+            NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(openDownloadsIntent(context))
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
+    /** Clears progress and paused notices; the completion notice stays until tapped. */
+    fun cancel(context: Context) {
         runCatching {
-            nm.notify(
-                NOTIFICATION_ID_COMPLETE,
-                NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle(title)
-                    .setContentText(text)
-                    .setContentIntent(openDownloadsIntent(context))
-                    .setAutoCancel(true)
-                    .build(),
-            )
+            val nm = NotificationManagerCompat.from(context)
+            nm.cancel(NOTIFICATION_ID_PROGRESS)
+            nm.cancel(NOTIFICATION_ID_PAUSED)
         }
     }
 
-    /** Clears the progress notice; the completion notice stays until tapped. */
-    fun cancel(context: Context) {
-        runCatching { NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID_PROGRESS) }
+    fun cancelPaused(context: Context) {
+        runCatching { NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID_PAUSED) }
     }
 
     private fun openDownloadsIntent(context: Context): PendingIntent = PendingIntent.getActivity(
@@ -168,6 +190,9 @@ object DownloadNotifications {
     }
 }
 
+internal fun progressNotificationId(paused: Boolean): Int =
+    if (paused) DownloadNotifications.NOTIFICATION_ID_PAUSED else DownloadNotifications.NOTIFICATION_ID_PROGRESS
+
 /**
  * The byte-weighted active-scope snapshot the notification renders, straight
  * from the same query the chip and the Downloads bar use.
@@ -193,12 +218,15 @@ class DownloadActionReceiver : BroadcastReceiver() {
                 when (intent.action) {
                     DownloadNotifications.ACTION_PAUSE -> {
                         container.library.pauseDownloads()
-                        // The foreground notice dies with the cancelled work; this
-                        // re-post explains why nothing is moving.
+                        // Posted on NOTIFICATION_ID_PAUSED so SystemForegroundService's
+                        // async stopForeground(REMOVE) on NOTIFICATION_ID_PROGRESS
+                        // never wipes the paused notice.
                         val p = downloadScopeProgress(container.database)
-                        DownloadNotifications.showProgress(
-                            context, p.doneCount, p.totalCount, p.bytesDone, p.bytesTotal, paused = true,
-                        )
+                        if (p.totalCount > 0) {
+                            DownloadNotifications.showProgress(
+                                context, p.doneCount, p.totalCount, p.bytesDone, p.bytesTotal, paused = true,
+                            )
+                        }
                     }
                     DownloadNotifications.ACTION_RESUME -> {
                         DownloadNotifications.cancel(context)
@@ -206,6 +234,7 @@ class DownloadActionReceiver : BroadcastReceiver() {
                     }
                     DownloadNotifications.ACTION_CANCEL_ALL -> {
                         DownloadWorker.requestCancelAll()
+                        DownloadScheduler.cancelRetry(context)
                         val db = container.database
                         db.downloadDao().deleteByStatus(DownloadStatus.QUEUED)
                         for (row in db.downloadDao().byStatus(DownloadStatus.RUNNING)) {

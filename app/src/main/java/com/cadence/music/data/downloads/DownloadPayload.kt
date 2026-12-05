@@ -3,6 +3,7 @@ package com.cadence.music.data.downloads
 import org.json.JSONObject
 import java.io.File
 import java.net.URLDecoder
+import java.security.MessageDigest
 
 /**
  * Subsonic servers answer a failed /rest/download with HTTP 200 and a tiny
@@ -188,12 +189,59 @@ fun describe(error: RemoteError): String {
 }
 
 /** Sanitized, extension-less on-disk name shared by every download file. */
-fun downloadBaseName(sourceId: String, serverId: String): String =
-    (serverId.ifBlank { sourceId }).replace(Regex("[^A-Za-z0-9_-]"), "_")
+fun downloadBaseName(sourceId: String, serverId: String): String {
+    val prefix = (serverId.ifBlank { sourceId })
+        .replace(Regex("[^A-Za-z0-9_-]"), "_")
+        .take(120)
+        .ifEmpty { "track" }
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("$sourceId\u0000$serverId".toByteArray(Charsets.UTF_8))
+    val hex = "0123456789abcdef"
+    val hash = buildString(12) {
+        for (i in 0 until 6) {
+            val b = digest[i].toInt() and 0xFF
+            append(hex[b ushr 4])
+            append(hex[b and 0x0F])
+        }
+    }
+    return "${prefix}_$hash"
+}
 
 /** Conventional on-disk name for a downloaded track, safe against path traversal. */
 fun downloadFileName(sourceId: String, serverId: String, extension: String = "audio"): String =
     "${downloadBaseName(sourceId, serverId)}.${safeExtension(extension) ?: "audio"}"
+
+/** True when [fileName] is a stale audio sibling of [outBase] or [oldBase] (never partials or [keptFileName]). */
+internal fun isAudioSiblingForBases(
+    fileName: String,
+    keptFileName: String,
+    outBase: String,
+    oldBase: String,
+): Boolean {
+    if (fileName == keptFileName || fileName.endsWith(".part") || fileName.endsWith(".meta")) return false
+    val stem = fileName.substringBefore('.')
+    return stem == outBase || stem == oldBase
+}
+
+internal fun contentRangeStart(header: String?): Long? =
+    header?.let { Regex("""bytes\s+(\d+)-""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toLongOrNull() }
+
+// Extracts the complete length from either a 206 ("bytes a-b/N") or 416 ("bytes */N") header.
+internal fun contentRangeTotal(header: String?): Long? =
+    header?.let {
+        Regex("""bytes\s+(?:\*|\d+-\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+            .find(it)?.groupValues?.get(1)?.toLongOrNull()
+    }
+
+/**
+ * Returns the verified total byte length when an HTTP 416 response proves [tmpFile]
+ * already holds the full, playable audio file; null otherwise.
+ */
+internal fun complete416Total(rangeHeader: String?, totalHint: Long, tmpFile: File): Long? {
+    val expected = contentRangeTotal(rangeHeader) ?: totalHint.takeIf { it > 0L } ?: return null
+    if (expected <= 0L || !tmpFile.isFile || tmpFile.length() != expected) return null
+    return if (audioFileIssue(tmpFile) == null) expected else null
+}
 
 /** MIME hint for a downloaded file; null when the extension is unknown. */
 fun mimeForExtension(extension: String): String? =

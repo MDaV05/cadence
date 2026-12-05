@@ -1,7 +1,15 @@
 package com.cadence.music.data.downloads
 
+import androidx.work.ExistingWorkPolicy
 import com.cadence.music.data.db.DownloadEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -202,5 +210,104 @@ class DownloadQueueLogicTest {
         val queued = listOf(queuedRow("a", enqueuedAt = 100), queuedRow("b", enqueuedAt = 200))
         assertNull(queuedMoveWrites(queued, "zz", "plex", -1))
         assertNull(queuedMoveWrites(queued, "a", "plex", 0))
+    }
+
+    // ---- transcode format matching & pre-v18 null compatibility ----
+
+    @Test
+    fun `pre-v18 null transcode matches raw and rejects transcoded formats`() {
+        assertTrue(isSameDownloadFormat(priorTranscode = null, requestedFormat = "raw"))
+        assertFalse(isSameDownloadFormat(priorTranscode = null, requestedFormat = "opus"))
+        assertTrue(isSameDownloadFormat(priorTranscode = "opus", requestedFormat = "opus"))
+        assertFalse(isSameDownloadFormat(priorTranscode = "raw", requestedFormat = "opus"))
+    }
+
+    // ---- per-item retry delay alignment & work policy ----
+
+    @Test
+    fun `nextRetryDelayMillis returns null when empty, 0 when due, and earliest remaining backoff`() {
+        val now = 10_000L
+        assertNull(nextRetryDelayMillis(emptyList(), now))
+
+        val withDue = listOf(
+            queuedRow("backoff", enqueuedAt = 1).copy(nextAttemptAt = now + 60_000L),
+            queuedRow("healthy", enqueuedAt = 2).copy(nextAttemptAt = 0L),
+        )
+        assertEquals(0L, nextRetryDelayMillis(withDue, now))
+
+        val onlyBackoff = listOf(
+            queuedRow("later", enqueuedAt = 1).copy(nextAttemptAt = now + 300_000L),
+            queuedRow("sooner", enqueuedAt = 2).copy(nextAttemptAt = now + 60_000L),
+        )
+        assertEquals(60_000L, nextRetryDelayMillis(onlyBackoff, now))
+    }
+
+    @Test
+    fun `workPolicyForStart replaces idle or backed-off work and appends only when draining`() {
+        assertEquals(ExistingWorkPolicy.REPLACE, workPolicyForStart(replace = true, isDraining = false))
+        assertEquals(ExistingWorkPolicy.REPLACE, workPolicyForStart(replace = true, isDraining = true))
+        // Priority-1 tap when not draining replaces any stale/backed-off work immediately
+        assertEquals(ExistingWorkPolicy.REPLACE, workPolicyForStart(replace = false, isDraining = false))
+        // When an active drain is running, keep it alive and append a follow-up check
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, workPolicyForStart(replace = false, isDraining = true))
+    }
+
+    // ---- DrainLock concurrency & REPLACE handoff ----
+
+    @Test
+    fun `drain lock waits for unwinding holder to release before acquiring`() = runBlocking {
+        val lock = DrainLock(waitTimeoutMs = 1_000L, pollStepMs = 5L)
+        assertTrue(lock.acquireOrRequestReschedule())
+        assertTrue(lock.isHeld)
+
+        val waiter = async { lock.acquireOrRequestReschedule() }
+        delay(30L)
+        assertFalse(lock.release()) // holder finished fast before waiter timed out
+        assertTrue(waiter.await())
+        assertTrue(lock.isHeld)
+        assertFalse(lock.release())
+        assertFalse(lock.isHeld)
+    }
+
+    @Test
+    fun `drain lock requests reschedule on holder release when waiter times out`() = runBlocking {
+        val lock = DrainLock(waitTimeoutMs = 40L, pollStepMs = 5L)
+        assertTrue(lock.acquireOrRequestReschedule())
+
+        val waiter = async { lock.acquireOrRequestReschedule() }
+        assertFalse(waiter.await()) // timed out cleanly instead of hanging
+        assertTrue(lock.release()) // holder learns a replacement arrived and must reschedule
+        assertFalse(lock.isHeld)
+    }
+
+    @Test
+    fun `cancelled waiter does not acquire or leak drain lock`() = runBlocking {
+        val lock = DrainLock(waitTimeoutMs = 1_000L, pollStepMs = 5L)
+        assertTrue(lock.acquireOrRequestReschedule())
+
+        var threwCancel = false
+        val waiter = launch {
+            try {
+                lock.acquireOrRequestReschedule()
+            } catch (_: CancellationException) {
+                threwCancel = true
+            }
+        }
+        delay(20L)
+        waiter.cancel()
+        waiter.join()
+        assertTrue(threwCancel)
+        assertFalse(lock.release())
+        assertFalse(lock.isHeld)
+    }
+
+    // ---- notification progress vs paused ID separation ----
+
+    @Test
+    fun `paused notification uses distinct id from foreground progress notification`() {
+        assertNotEquals(
+            progressNotificationId(paused = false),
+            progressNotificationId(paused = true),
+        )
     }
 }

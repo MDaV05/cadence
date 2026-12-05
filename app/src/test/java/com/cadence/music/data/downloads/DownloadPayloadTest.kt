@@ -171,4 +171,39 @@ class DownloadPayloadTest {
             f.delete()
         }
     }
+
+    @Test
+    fun `contentRangeStart and contentRangeTotal parse 206 and 416 headers`() {
+        assertEquals(512L, contentRangeStart("bytes 512-4095/4096"))
+        assertEquals(4096L, contentRangeTotal("bytes 512-4095/4096"))
+        assertEquals(4096L, contentRangeTotal("bytes */4096"))
+        assertEquals(4096L, contentRangeTotal("BYTES */4096"))
+        assertNull(contentRangeTotal("bytes */*"))
+        assertNull(contentRangeTotal(null))
+        assertNull(contentRangeStart("bytes */4096"))
+    }
+
+    @Test
+    fun `416 partial completes only when size matches expected total and audio is valid`() {
+        val validAudio = File.createTempFile("cadence", ".part")
+        val errorPage = File.createTempFile("cadence", ".part")
+        try {
+            validAudio.writeBytes(bytes(0x49, 0x44, 0x33, 0x03, size = 4096))
+            errorPage.writeBytes(navidromeError.toByteArray())
+
+            // Matches Content-Range total and passes audioFileIssue -> finalize!
+            assertEquals(4096L, complete416Total("bytes */4096", -1L, validAudio))
+            // Falls back to known totalBytes only when Content-Range is absent
+            assertEquals(4096L, complete416Total(null, 4096L, validAudio))
+            // Server Content-Range overrides stale totalHint if length differs
+            assertNull(complete416Total("bytes */8192", 4096L, validAudio))
+            // Unplayable error body of matching size must still be rejected
+            assertNull(complete416Total("bytes */${errorPage.length()}", -1L, errorPage))
+            // Unknown total on both header and prior row -> cannot confirm complete
+            assertNull(complete416Total("bytes */*", -1L, validAudio))
+        } finally {
+            validAudio.delete()
+            errorPage.delete()
+        }
+    }
 }
