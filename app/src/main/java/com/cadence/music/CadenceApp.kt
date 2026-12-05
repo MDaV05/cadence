@@ -58,6 +58,56 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+sealed interface UpdateDownloadState {
+    data object Idle : UpdateDownloadState
+    data class Downloading(val tag: String) : UpdateDownloadState
+    data class Failed(val tag: String, val message: String) : UpdateDownloadState
+}
+
+internal fun startTrackedUpdateDownload(
+    tag: String,
+    assetUrl: String,
+    activeDownloads: MutableMap<String, Job>,
+    scope: CoroutineScope,
+    state: MutableStateFlow<UpdateDownloadState>,
+    isTrustedUrl: (String) -> Boolean = ::isTrustedReleaseUrl,
+    runDownload: () -> Unit,
+): Job {
+    require(isSafeUpdateTag(tag)) { "Unsafe update tag" }
+    require(isTrustedUrl(assetUrl)) { "Untrusted update URL" }
+    synchronized(activeDownloads) {
+        val existing = activeDownloads[tag]
+        if (existing != null && existing.isActive) return existing
+        state.value = UpdateDownloadState.Downloading(tag)
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                runDownload()
+                if (state.value == UpdateDownloadState.Downloading(tag)) {
+                    state.value = UpdateDownloadState.Idle
+                }
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) {
+                    if (state.value == UpdateDownloadState.Downloading(tag)) {
+                        state.value = UpdateDownloadState.Idle
+                    }
+                    throw e
+                }
+                state.value = UpdateDownloadState.Failed(
+                    tag = tag,
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Update download failed",
+                )
+            } finally {
+                synchronized(activeDownloads) {
+                    if (activeDownloads[tag] === job) activeDownloads.remove(tag)
+                }
+            }
+        }
+        activeDownloads[tag] = job
+        return job
+    }
+}
+
 class CadenceApp : Application(), coil.ImageLoaderFactory {
 
     lateinit var container: AppContainer
@@ -234,6 +284,8 @@ class AppContainer(app: Application) {
 
     private val _updateStatus = MutableStateFlow<UpdateStatus>(Idle)
     val updateStatus: StateFlow<UpdateStatus> = _updateStatus
+    private val _updateDownloadState = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
+    val updateDownloadState: StateFlow<UpdateDownloadState> = _updateDownloadState
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = HashMap<String, Job>()
 
@@ -249,6 +301,11 @@ class AppContainer(app: Application) {
 
     /** Runs one check; every failure path lands on Failed, never throws. */
     suspend fun refreshUpdateStatus() {
+        synchronized(activeDownloads) {
+            if (activeDownloads.isEmpty()) {
+                _updateDownloadState.value = UpdateDownloadState.Idle
+            }
+        }
         _updateStatus.value = Checking
         val rel = fetchLatest()
         val installed = installedVersion()
@@ -271,28 +328,16 @@ class AppContainer(app: Application) {
         launchUpdateDownload(tag, assetUrl)
     }
 
-    internal fun launchUpdateDownload(tag: String, assetUrl: String): Job {
-        require(isSafeUpdateTag(tag)) { "Unsafe update tag" }
-        require(isTrustedReleaseUrl(assetUrl)) { "Untrusted update URL" }
-        synchronized(activeDownloads) {
-            val existing = activeDownloads[tag]
-            if (existing != null && existing.isActive) return existing
-            lateinit var job: Job
-            job = updateScope.launch {
-                try {
-                    downloadAndVerifyUpdate(tag, assetUrl)
-                } catch (_: Throwable) {
-                    // Errors clean up staging files inside downloadAndVerifyUpdate; avoid crashing appScope.
-                } finally {
-                    synchronized(activeDownloads) {
-                        if (activeDownloads[tag] === job) activeDownloads.remove(tag)
-                    }
-                }
-            }
-            activeDownloads[tag] = job
-            return job
+    internal fun launchUpdateDownload(tag: String, assetUrl: String): Job =
+        startTrackedUpdateDownload(
+            tag = tag,
+            assetUrl = assetUrl,
+            activeDownloads = activeDownloads,
+            scope = updateScope,
+            state = _updateDownloadState,
+        ) {
+            downloadAndVerifyUpdate(tag, assetUrl)
         }
-    }
 
     private fun downloadAndVerifyUpdate(tag: String, assetUrl: String) {
         cleanupLegacyExternalUpdates()
