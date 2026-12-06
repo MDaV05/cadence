@@ -12,7 +12,7 @@ A light, fast, native Android music player for your own library — freedom of s
 - **Three library modes** — local files only, remote servers only, or unified hybrid
 - **Unified library** — sync your songs under their album and artist, even if they're from multiple sources
 - **Offline first** — per-track/album/playlist downloads, plus an LRU stream cache so streamed songs replay without network
-- **Downloaded tracks join the local set** — marked "Downloaded", included in local browsing, shuffle, and search
+- **Downloaded tracks join the local set** — shown with a downloaded badge and included in local browsing, offline-only mode, shuffle, and search
 - **Full queue control** — play next, add to queue, drag-reorder, repeat, shuffle
 - **Sound tuning** — ReplayGain normalization, 5-band equalizer + bass boost, gapless playback
 - **Rich metadata** — synced lyrics (LRCLIB, Subsonic/OpenSubsonic servers, and embedded MP3/FLAC/MP4 tags), artist bios and images (Wikipedia), MusicBrainz-backed art

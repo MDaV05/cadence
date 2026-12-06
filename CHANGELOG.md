@@ -3,20 +3,24 @@
 ## Unreleased
 
 - **Build, Release & Flavors**:
-  - Scoped `google-services` and `firebase-crashlytics` plugins and dependencies to `github` builds so `fdroid` builds stay pure FOSS, dropped Firebase Analytics, and updated the local fallback `versionName` to `0.19.0-beta.1` (`app/build.gradle.kts`, `CadenceApp`).
+  - Scoped `google-services` and `firebase-crashlytics` plugins and dependencies to `github` builds so `fdroid` builds stay pure FOSS, dropped Firebase Analytics, included `github` in aggregate `lint` and `test` tasks, and updated the local fallback `versionName` to `0.19.0-beta.1` (`app/build.gradle.kts`, `CadenceApp`).
   - Added `.sha256` checksum generation and upload alongside release APKs in `.github/workflows/release.yml`.
 - **Security & Network Hardening**:
-  - Hardened the `github` self-updater with app-private APK staging (`filesDir/updates`), signing certificate and package verification, trusted GitHub HTTPS redirect checks, and SemVer-aware tag comparison (`UpdateChecker`, `CadenceApp`).
-  - Blocked automatic `https://` to `http://` secondary URL failover unless `allowInsecureHttpFallback` is enabled (`ServerUrls`, `Prefs`).
+  - Hardened the `github` self-updater with app-private APK staging (`filesDir/updates`), signing certificate and package verification, trusted GitHub HTTPS redirect checks, SemVer-aware tag comparison, and reactive `UpdateDownloadState` progress and failure reporting (`UpdateChecker`, `CadenceApp`, `AppNav`, `AboutTab`).
+  - Blocked automatic `https://` to `http://` secondary URL failover unless explicitly opted in via the `Allow HTTP fallback` toggle (`ServerUrls`, `Prefs`, `AddServerSheet`).
+  - Isolated widget transport broadcasts in an unexported `WidgetActionReceiver`, guarded `Release notes` links to `https://`, and made external `startActivity` launches fail safely (`AndroidManifest.xml`, `Screens`).
   - Hardened `TelegramStreamProxy` HTTP header bounds, exception handling, byte-range clamping, and socket lifecycle; replaced API 33 `InputStream.readNBytes` with API 26-safe `MetadataHttpClient.readBounded`.
-- **Sources, Sync & Room Database**:
+- **Sources, Sync, Downloads & Room Database**:
   - Propagated HTTP/JSON errors out of `EmbyLikeSource`, `PlexSource`, and `SubsonicSource`, improved artist metadata parsing, resolved `PlexSource.downloadUrl()` directly from track `Part` metadata, and pruned dead `search()` / server `scan()` stubs.
-  - Hardened `BaleSource` with on-demand `getFile` resolution (30-minute TTL cache), URL-encoded query parameters, same-origin redirect guards, and incremental append/merge sync without deleting tracks outside the 100-update `getUpdates` window.
+  - Hardened `BaleSource` with on-demand `getFile` resolution (30-minute TTL cache), URL-encoded query parameters, same-origin redirect guards, incremental append/merge sync without deleting tracks outside the 100-update `getUpdates` window, and clearer setup defaults/validation.
   - Fixed `TelegramManager` startup retries, error propagation, uncapped chat/audio pagination, bounded async queue handling, and `TelegramSource` cold-start readiness guards.
+  - Fixed `DownloadWorker` drain-lock races, retry backoff, and transcode metadata persistence; cleaned orphan `RUNNING` download rows on startup; and added reactive mode-filtered `LibraryRepository` flows.
   - Gated `LocalSource` `GENRE` queries on API 30+ and preserved `trackNumber`; added dual-URL failover, track relinking across `albumKey` moves, ReplayGain skip stamps, audio permission guards, `SyncWorker` retry/cancellation handling, and orphan `lyrics` / `track_art_override` / cover file cleanup.
 - **Playback, UI, Theme & Widgets**:
   - Cleaned `FallbackDataSource`, made `StreamCache` clear/rebuild safe, opted into Media3 `@UnstableApi`, fixed playback retry loops, `onDestroy` state/art cleanup, ReplayGain + fade coordination, listen timer, startup queue handling, and `MainActivity` `MEDIA_PLAY_FROM_SEARCH` intent registration.
-  - Fixed WCAG `onPrimary` and light-mode skin accents, dark-mode `outline` / `outlineVariant` contrast, `Fraunces` optical size, system bars, scrimmed album art backdrop, `SeekBar` / pager / `mediaId` keys, and home screen widget layout, contrast, sizing, and lifecycle handling.
+  - Fixed WCAG `onPrimary` and light-mode skin accents, dark-mode `outline` / `outlineVariant` contrast, `Fraunces` optical size, system bar polarity preservation on `NowPlayingScreen`, scrimmed album art backdrop, `SeekBar` / pager / `mediaId` keys, and Apple skin `"View album"` `albumNorm` navigation.
+  - Added adaptive `NavigationRail` (`>= 840dp`) and reactive `UpdatePopup` download UI (`AppNav`), reactive mode-aware `HomeScreen` shelves with live hour-tick greeting clock, lazy `LibraryScreen` tabs with reactive album covers and host-scoped Snackbars, `rememberSaveable` UI/dialog state, bottom FAB clearance in `PlaylistScreens` with background cover deletion, and `48dp` touch targets and `Role.Switch` `toggleable` semantics across download badges, Smart Mixes, Liked Songs, and Settings.
+  - Fixed home screen widget layout (`WidgetActionReceiver`, `PlayerWidget`, `LargePlayerWidget`), placeholder/badge contrast, density-scaled rounded art, `goAsync()` timeout safety, and lifecycle cleanup.
 
 ## 0.19.0-beta.1
 
