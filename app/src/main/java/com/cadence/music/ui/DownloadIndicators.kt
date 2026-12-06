@@ -39,7 +39,7 @@ fun DownloadStatusIcon(
             IconButton(
                 onClick = onCancel,
                 modifier = modifier
-                    .size(32.dp)
+                    .size(48.dp)
                     .semantics { contentDescription = "Cancel download" },
             ) {
                 CircularProgressIndicator(
@@ -49,12 +49,14 @@ fun DownloadStatusIcon(
             }
         } else {
             CircularProgressIndicator(
-                modifier = modifier.size(18.dp),
+                modifier = modifier
+                    .size(18.dp)
+                    .semantics { contentDescription = "Downloading" },
                 strokeWidth = 2.dp,
             )
         }
         status == DownloadStatus.QUEUED -> if (onCancel != null) {
-            IconButton(onClick = onCancel, modifier = modifier.size(32.dp)) {
+            IconButton(onClick = onCancel, modifier = modifier.size(48.dp)) {
                 Icon(
                     Icons.Filled.Schedule,
                     contentDescription = "Cancel download",
@@ -71,7 +73,7 @@ fun DownloadStatusIcon(
             )
         }
         status == DownloadStatus.FAILED -> if (onRetry != null) {
-            IconButton(onClick = onRetry, modifier = modifier.size(32.dp)) {
+            IconButton(onClick = onRetry, modifier = modifier.size(48.dp)) {
                 Icon(
                     Icons.Filled.ErrorOutline,
                     contentDescription = "Retry download",
@@ -93,7 +95,7 @@ fun DownloadStatusIcon(
             tint = MaterialTheme.colorScheme.primary,
             modifier = modifier.size(18.dp),
         )
-        onDownload != null -> IconButton(onClick = onDownload, modifier = modifier.size(32.dp)) {
+        onDownload != null -> IconButton(onClick = onDownload, modifier = modifier.size(48.dp)) {
             Icon(
                 Icons.Filled.Download,
                 contentDescription = "Download for offline",
