@@ -1,78 +1,85 @@
 package com.cadence.music.ui
 
 import android.app.Activity
-import android.widget.Toast
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Surface
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.Sort
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Tab
 import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,25 +88,38 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.paging.LoadState
 import androidx.paging.cachedIn
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.cadence.music.AppContainer
 import com.cadence.music.data.DownloadStatusRow
 import com.cadence.music.data.WriteConsentRequired
@@ -111,6 +131,32 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+internal fun windowWidthDp(): Dp {
+    val density = LocalDensity.current
+    val widthPx = LocalWindowInfo.current.containerSize.width
+    return with(density) { widthPx.toDp() }
+}
+
+internal suspend fun resolveTrackArtModel(
+    context: Context,
+    container: AppContainer,
+    track: TrackEntity,
+    artVersion: Int = 0,
+): Any? = withContext(Dispatchers.IO) {
+    val url = container.artResolver.urlFor(track) ?: return@withContext null
+    if (url.startsWith("file://")) {
+        val mtime = File(url.removePrefix("file://")).lastModified()
+        ImageRequest.Builder(context)
+            .data(url)
+            .memoryCacheKey("$url#$mtime#$artVersion")
+            .build()
+    } else {
+        url
+    }
+}
 
 @Composable
 fun LibraryScreen(
@@ -124,16 +170,14 @@ fun LibraryScreen(
     onOpenSmart: (String) -> Unit = {},
 ) {
     val player = container.player
-    val albumGroups by container.library.albumGroups()
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val artists by container.library.artistTiles()
-        .collectAsStateWithLifecycle(initialValue = emptyList())
 
     // Seeded from the entry argument so a "Playlists" quick-tile visit can land on
     // tab 3; keyed like SettingsScreen's initialTab so a fresh entry re-seeds.
     var tab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab) }
-    var showNewPlaylist by remember { mutableStateOf(false) }
+    var showNewPlaylist by rememberSaveable { mutableStateOf(false) }
     val songsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val albumsGridState = rememberLazyGridState()
+    val artistsGridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(reselectTrigger) {
@@ -189,7 +233,6 @@ fun LibraryScreen(
                     Tab(
                         selected = tab == i,
                         onClick = { tab = i },
-                        modifier = Modifier.padding(horizontal = 20.dp),
                         text = { Text(label, style = MaterialTheme.typography.labelLarge) },
                     )
                 }
@@ -198,9 +241,9 @@ fun LibraryScreen(
             SourceFilterBar(container = container)
 
             when (tab) {
-                0 -> songsTab(container, onArtistClick, onAlbumClick, player, songsListState)
-                1 -> albumsTab(albumGroups, container, onAlbumClick)
-                2 -> artistsTab(artists, onArtistClick)
+                0 -> SongsTab(container, onArtistClick, onAlbumClick, player, songsListState)
+                1 -> AlbumsTab(container, onAlbumClick, albumsGridState)
+                2 -> ArtistsTab(container, onArtistClick, artistsGridState)
                 3 -> PlaylistsContent(container, onOpen = onOpenPlaylist, onOpenLiked = onOpenLiked, onOpenSmart = onOpenSmart)
             }
         }
@@ -247,77 +290,101 @@ fun TrackRow(
     downloadRow: DownloadStatusRow? = null,
     onClick: () -> Unit,
 ) {
-    val art by produceState<String?>(null, track.id) {
-        value = container.artResolver.urlFor(track)
-    }
-    var showSheet by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var artVersion by rememberSaveable(track.id) { mutableIntStateOf(0) }
+    val art by produceState<Any?>(null, track.id, track.albumKey, track.albumMediaId, artVersion) {
+        value = resolveTrackArtModel(context, container, track, artVersion)
+    }
+    var showSheet by rememberSaveable(track.id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val feedback = LocalDownloadFeedback.current
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = { showSheet = true })
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
-            model = art,
-            contentDescription = null,
+        Row(
             modifier = Modifier
-                .size(48.dp)
-                .clip(MaterialTheme.shapes.extraSmall)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(track.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
-            val sub = when {
-                track.sourceId == "local" -> listOfNotNull(track.artistName.ifBlank { null }, "Local")
-                else -> listOfNotNull(track.artistName.ifBlank { null }, formatStreamTag(container.prefs, track.sourceId, track.serverId))
+                .weight(1f)
+                .combinedClickable(onClick = onClick, onLongClick = { showSheet = true })
+                .padding(
+                    start = 16.dp,
+                    end = if (track.sourceId != "local") 4.dp else 16.dp,
+                    top = 12.dp,
+                    bottom = 12.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AsyncImage(
+                model = art,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            )
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(
+                    track.title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val sub = when {
+                    track.sourceId == "local" -> listOfNotNull(track.artistName.ifBlank { null }, "Local")
+                    else -> listOfNotNull(track.artistName.ifBlank { null }, formatStreamTag(container.prefs, track.sourceId, track.serverId))
+                }
+                Text(
+                    sub.joinToString(" • "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Text(
-                sub.joinToString(" • "),
+                formatDuration(track.durationMs),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
             )
         }
-        Text(
-            formatDuration(track.durationMs),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         // Server tracks always show their offline state, and the badge is the
         // tap target: queued/running cancels, failed retries — no long-press
-        // needed for common work. The offline check lives on the badge now,
-        // so the row subtitle keeps the source tag instead of "Downloaded".
+        // needed for common work. Isolated outside combinedClickable so
+        // mis-taps never wipe the playback queue via playNow.
         if (track.sourceId != "local") {
             val downloaded = track.path != null
-            DownloadStatusIcon(
-                status = downloadRow?.download?.status ?: downloadStatus,
-                isDownloaded = downloaded,
-                onDownload = if (!downloaded) {
-                    {
-                        enqueueWithFeedback(
-                            listOf(track), scope, container.library, container.prefs,
-                            context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
-                        )
-                    }
-                } else {
-                    null
-                },
-                onCancel = if (downloadRow != null) {
-                    { scope.launch { container.library.cancelDownload(downloadRow.download, downloadRow.track) } }
-                } else {
-                    null
-                },
-                onRetry = if (downloadRow != null) {
-                    { scope.launch { container.library.retryDownload(downloadRow.download, downloadRow.track) } }
-                } else {
-                    null
-                },
-            )
+            Box(
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                DownloadStatusIcon(
+                    status = downloadRow?.download?.status ?: downloadStatus,
+                    isDownloaded = downloaded,
+                    onDownload = if (!downloaded) {
+                        {
+                            enqueueWithFeedback(
+                                listOf(track), scope, container.library, container.prefs,
+                                context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onCancel = if (downloadRow != null) {
+                        { scope.launch { container.library.cancelDownload(downloadRow.download, downloadRow.track) } }
+                    } else {
+                        null
+                    },
+                    onRetry = if (downloadRow != null) {
+                        { scope.launch { container.library.retryDownload(downloadRow.download, downloadRow.track) } }
+                    } else {
+                        null
+                    },
+                )
+            }
         }
     }
 
@@ -328,6 +395,7 @@ fun TrackRow(
             onArtistClick = onArtistClick,
             onAlbumClick = onAlbumClick,
             onDismiss = { showSheet = false },
+            onCoverUpdated = { artVersion++ },
         )
     }
 }
@@ -340,15 +408,23 @@ fun TrackActionsSheet(
     onArtistClick: (String) -> Unit = {},
     onAlbumClick: (String) -> Unit = {},
     onDismiss: () -> Unit,
+    onCoverUpdated: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val snackbarScope = remember(context, lifecycleOwner) {
+        (context.hostActivity() as? LifecycleOwner)?.lifecycleScope ?: lifecycleOwner.lifecycleScope
+    }
     val feedback = LocalDownloadFeedback.current
-    var showEdit by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-    var sheetVisible by remember { mutableStateOf(true) }
-    var pendingEdit by remember { mutableStateOf<PendingEdit?>(null) }
-    var pendingDelete by remember { mutableStateOf(false) }
+    var showEdit by rememberSaveable(track.id) { mutableStateOf(false) }
+    var showDeleteConfirm by rememberSaveable(track.id) { mutableStateOf(false) }
+    var sheetVisible by rememberSaveable(track.id) { mutableStateOf(true) }
+    var pendingEdit by rememberSaveable(track.id, stateSaver = PendingEditSaver) {
+        mutableStateOf<PendingEdit?>(null)
+    }
+    var pendingDelete by rememberSaveable(track.id) { mutableStateOf(false) }
+    var showNew by rememberSaveable(track.id) { mutableStateOf(false) }
 
     // Featuring names beyond the primary artist that actually own a library
     // page. The raw tag is authoritative when present; blank counts as absent.
@@ -363,7 +439,10 @@ fun TrackActionsSheet(
         }
     }
 
-    fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    fun showSnackbar(msg: String) {
+        snackbarScope.launch { feedback.snackbar.showSnackbar(msg) }
+    }
+
     fun close() {
         sheetVisible = false
         onDismiss()
@@ -375,8 +454,9 @@ fun TrackActionsSheet(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val ok = container.library.setTrackCover(track.id, uri)
-            toast(if (ok) "Cover updated" else "Couldn't set cover")
-            if (ok) close()
+            if (ok) onCoverUpdated()
+            showSnackbar(if (ok) "Cover updated" else "Couldn't set cover")
+            close()
         }
     }
 
@@ -388,26 +468,28 @@ fun TrackActionsSheet(
                 try {
                     if (pendingDelete) {
                         val ok = container.library.deleteLocalFile(track)
-                        toast(if (ok) "File deleted" else "Couldn't delete file")
-                        if (ok) close()
+                        showSnackbar(if (ok) "File deleted" else "Couldn't delete file")
+                        close()
                     } else {
                         pendingEdit?.let { e ->
                             val ok = container.library.updateTrackMetadata(track.id, e.title, e.artist, e.album, e.genre)
-                            toast(if (ok) "Metadata updated" else "Couldn't update metadata")
+                            showSnackbar(if (ok) "Metadata updated" else "Couldn't update metadata")
                             if (ok) {
                                 showEdit = false
                                 close()
                             }
                         }
                     }
-                } catch (e: WriteConsentRequired) {
-                    toast("Couldn't complete — permission denied")
+                } catch (_: WriteConsentRequired) {
+                    showSnackbar("Couldn't complete — permission denied")
+                    if (pendingDelete) close()
                 } finally {
                     pendingEdit = null
                     pendingDelete = false
                 }
             } else {
-                toast("Not changed — permission denied")
+                showSnackbar("Not changed — permission denied")
+                if (pendingDelete) close()
                 pendingEdit = null
                 pendingDelete = false
             }
@@ -418,7 +500,7 @@ fun TrackActionsSheet(
         scope.launch {
             try {
                 val ok = container.library.updateTrackMetadata(track.id, t, a, al, g)
-                toast(if (ok) "Metadata updated" else "Couldn't update metadata")
+                showSnackbar(if (ok) "Metadata updated" else "Couldn't update metadata")
                 if (ok) {
                     showEdit = false
                     close()
@@ -434,8 +516,8 @@ fun TrackActionsSheet(
         scope.launch {
             try {
                 val ok = container.library.deleteLocalFile(track)
-                toast(if (ok) "File deleted" else "Couldn't delete file")
-                if (ok) close()
+                showSnackbar(if (ok) "File deleted" else "Couldn't delete file")
+                close()
             } catch (e: WriteConsentRequired) {
                 pendingDelete = true
                 consentLauncher.launch(IntentSenderRequest.Builder(e.intentSender).build())
@@ -451,192 +533,216 @@ fun TrackActionsSheet(
         // (even while the sheet is open).
         val downloadRows by container.library.observeDownloads()
             .collectAsStateWithLifecycle(initialValue = emptyList())
-        var showNew by remember { mutableStateOf(false) }
         ModalBottomSheet(onDismissRequest = { close() }) {
-            if (track.albumName.isNotBlank()) {
-                ListItem(
-                    headlineContent = { Text("Go to album: ${track.albumName}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    leadingContent = { Icon(Icons.Filled.Album, null) },
-                    modifier = Modifier.clickable {
-                        onAlbumClick(track.albumNorm)
-                        close()
-                    },
-                )
-            }
-            if (track.artistName.isNotBlank()) {
-                ListItem(
-                    headlineContent = { Text("Go to artist: ${track.artistName}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    leadingContent = { Icon(Icons.Filled.Person, null) },
-                    modifier = Modifier.clickable {
-                        onArtistClick(track.artistName)
-                        close()
-                    },
-                )
-            }
-            extraArtists.forEach { name ->
-                ListItem(
-                    headlineContent = { Text("Go to artist: $name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text("Featuring") },
-                    leadingContent = { Icon(Icons.Filled.Person, null) },
-                    modifier = Modifier.clickable {
-                        onArtistClick(name)
-                        close()
-                    },
-                )
-            }
-            if (showNew) {
-                NewPlaylistDialog(
-                    onCreate = { name ->
-                        showNew = false
-                        scope.launch {
-                            val id = container.library.createPlaylist(name)
-                            if (id > 0) container.library.addToPlaylist(id, track.id)
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = 32.dp),
+            ) {
+                if (track.albumName.isNotBlank()) {
+                    item(key = "go-album") {
+                        ListItem(
+                            headlineContent = { Text("Go to album: ${track.albumName}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingContent = { Icon(Icons.Filled.Album, null) },
+                            modifier = Modifier.clickable {
+                                onAlbumClick(track.albumNorm)
+                                close()
+                            },
+                        )
+                    }
+                }
+                if (track.artistName.isNotBlank()) {
+                    item(key = "go-artist") {
+                        ListItem(
+                            headlineContent = { Text("Go to artist: ${track.artistName}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingContent = { Icon(Icons.Filled.Person, null) },
+                            modifier = Modifier.clickable {
+                                onArtistClick(track.artistName)
+                                close()
+                            },
+                        )
+                    }
+                }
+                items(extraArtists, key = { "extra:$it" }) { name ->
+                    ListItem(
+                        headlineContent = { Text("Go to artist: $name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { Text("Featuring") },
+                        leadingContent = { Icon(Icons.Filled.Person, null) },
+                        modifier = Modifier.clickable {
+                            onArtistClick(name)
                             close()
-                        }
-                    },
-                    onDismiss = { showNew = false },
-                )
-            } else {
+                        },
+                    )
+                }
                 // Like toggle — syncs to the server for server-backed sources;
                 // local/telegram/plex tracks keep the like on-device only.
-                ListItem(
-                    headlineContent = { Text(if (track.starred) "Unlike" else "Like") },
-                    leadingContent = {
-                        Icon(
-                            if (track.starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                            null,
-                            tint = if (track.starred) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    },
-                    modifier = Modifier.clickable {
-                        scope.launch {
-                            container.library.toggleStar(track)
-                            close()
-                        }
-                    },
-                )
+                item(key = "like") {
+                    ListItem(
+                        headlineContent = { Text(if (track.starred) "Unlike" else "Like") },
+                        leadingContent = {
+                            Icon(
+                                if (track.starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                null,
+                                tint = if (track.starred) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        modifier = Modifier.clickable {
+                            scope.launch {
+                                container.library.toggleStar(track)
+                                close()
+                            }
+                        },
+                    )
+                }
                 if (track.sourceId != "local") {
-                    // One download item mirroring the row badge's states: the
-                    // live queue row decides between cancel / retry / remove /
-                    // enqueue, so the sheet never offers a stale action.
-                    val downloadRow = downloadRows.firstOrNull {
-                        it.download.sourceId == track.sourceId &&
-                            it.download.trackServerId == track.serverId
-                    }
-                    when {
-                        downloadRow != null && (
-                            downloadRow.download.status == DownloadStatus.QUEUED ||
-                                downloadRow.download.status == DownloadStatus.RUNNING
-                            ) ->
-                            ListItem(
-                                headlineContent = { Text("Cancel download") },
-                                leadingContent = { Icon(Icons.Filled.Close, null) },
-                                modifier = Modifier.clickable {
-                                    scope.launch {
-                                        container.library.cancelDownload(downloadRow.download, track)
-                                    }
-                                    close()
-                                },
-                            )
-                        downloadRow != null && downloadRow.download.status == DownloadStatus.FAILED ->
-                            ListItem(
-                                headlineContent = { Text("Retry download") },
-                                leadingContent = { Icon(Icons.Filled.Refresh, null) },
-                                modifier = Modifier.clickable {
-                                    scope.launch {
-                                        container.library.retryDownload(downloadRow.download, track)
-                                    }
-                                    close()
-                                },
-                            )
-                        downloadRow?.download?.status == DownloadStatus.DONE || track.path != null ->
-                            ListItem(
-                                headlineContent = { Text("Remove download") },
-                                leadingContent = { Icon(Icons.Filled.Delete, null) },
-                                modifier = Modifier.clickable {
-                                    scope.launch { container.library.removeDownloadForTrack(track) }
-                                    close()
-                                },
-                            )
-                        else ->
-                            ListItem(
-                                headlineContent = { Text("Keep offline") },
-                                leadingContent = { Icon(Icons.Filled.Download, null) },
-                                modifier = Modifier.clickable {
-                                    enqueueWithFeedback(
-                                        listOf(track), scope, container.library, container.prefs,
-                                        context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
-                                    )
-                                    close()
-                                },
-                            )
+                    item(key = "download") {
+                        val downloadRow = downloadRows.firstOrNull {
+                            it.download.sourceId == track.sourceId &&
+                                it.download.trackServerId == track.serverId
+                        }
+                        when {
+                            downloadRow != null && (
+                                downloadRow.download.status == DownloadStatus.QUEUED ||
+                                    downloadRow.download.status == DownloadStatus.RUNNING
+                                ) ->
+                                ListItem(
+                                    headlineContent = { Text("Cancel download") },
+                                    leadingContent = { Icon(Icons.Filled.Close, null) },
+                                    modifier = Modifier.clickable {
+                                        scope.launch {
+                                            container.library.cancelDownload(downloadRow.download, track)
+                                        }
+                                        close()
+                                    },
+                                )
+                            downloadRow != null && downloadRow.download.status == DownloadStatus.FAILED ->
+                                ListItem(
+                                    headlineContent = { Text("Retry download") },
+                                    leadingContent = { Icon(Icons.Filled.Refresh, null) },
+                                    modifier = Modifier.clickable {
+                                        scope.launch {
+                                            container.library.retryDownload(downloadRow.download, track)
+                                        }
+                                        close()
+                                    },
+                                )
+                            downloadRow?.download?.status == DownloadStatus.DONE || track.path != null ->
+                                ListItem(
+                                    headlineContent = { Text("Remove download") },
+                                    leadingContent = { Icon(Icons.Filled.Delete, null) },
+                                    modifier = Modifier.clickable {
+                                        scope.launch { container.library.removeDownloadForTrack(track) }
+                                        close()
+                                    },
+                                )
+                            else ->
+                                ListItem(
+                                    headlineContent = { Text("Keep offline") },
+                                    leadingContent = { Icon(Icons.Filled.Download, null) },
+                                    modifier = Modifier.clickable {
+                                        enqueueWithFeedback(
+                                            listOf(track), scope, container.library, container.prefs,
+                                            context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
+                                        )
+                                        close()
+                                    },
+                                )
+                        }
                     }
                 }
                 if (track.sourceId == "local") {
+                    item(key = "edit") {
+                        ListItem(
+                            headlineContent = { Text("Edit metadata") },
+                            leadingContent = { Icon(Icons.Filled.Edit, null) },
+                            modifier = Modifier.clickable {
+                                sheetVisible = false
+                                showEdit = true
+                            },
+                        )
+                    }
+                }
+                item(key = "cover") {
                     ListItem(
-                        headlineContent = { Text("Edit metadata") },
-                        leadingContent = { Icon(Icons.Filled.Edit, null) },
-                        modifier = Modifier.clickable {
-                            sheetVisible = false
-                            showEdit = true
-                        },
+                        headlineContent = { Text("Set custom cover") },
+                        leadingContent = { Icon(Icons.Filled.AddPhotoAlternate, null) },
+                        modifier = Modifier.clickable { coverPicker.launch("image/*") },
                     )
                 }
-                ListItem(
-                    headlineContent = { Text("Set custom cover") },
-                    leadingContent = { Icon(Icons.Filled.AddPhotoAlternate, null) },
-                    modifier = Modifier.clickable { coverPicker.launch("image/*") },
-                )
                 if (track.sourceId == "local") {
-                    ListItem(
-                        headlineContent = { Text("Delete file") },
-                        leadingContent = { Icon(Icons.Filled.Delete, null) },
-                        modifier = Modifier.clickable {
-                            sheetVisible = false
-                            showDeleteConfirm = true
-                        },
-                    )
+                    item(key = "delete") {
+                        ListItem(
+                            headlineContent = { Text("Delete file") },
+                            leadingContent = { Icon(Icons.Filled.Delete, null) },
+                            modifier = Modifier.clickable {
+                                sheetVisible = false
+                                showDeleteConfirm = true
+                            },
+                        )
+                    }
                 }
-                ListItem(
-                    headlineContent = { Text("Play next") },
-                    leadingContent = { Icon(Icons.Filled.SkipNext, null) },
+                item(key = "play-next") {
+                    ListItem(
+                        headlineContent = { Text("Play next") },
+                        leadingContent = { Icon(Icons.Filled.SkipNext, null) },
                         modifier = Modifier.clickable {
                             container.player.playNext(track.toTrack())
                             close()
                         },
-                )
-                ListItem(
-                    headlineContent = { Text("Add to queue") },
-                    leadingContent = { Icon(Icons.Filled.PlaylistAdd, null) },
+                    )
+                }
+                item(key = "add-queue") {
+                    ListItem(
+                        headlineContent = { Text("Add to queue") },
+                        leadingContent = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null) },
                         modifier = Modifier.clickable {
                             container.player.addToQueue(track.toTrack())
                             close()
                         },
-                )
-                ListItem(
-                    headlineContent = { Text("New playlist…") },
-                    leadingContent = { Icon(Icons.Filled.Add, null) },
-                    modifier = Modifier.clickable { showNew = true },
-                )
-                LazyColumn(Modifier.padding(bottom = 32.dp)) {
-                    items(playlists, key = { it.id }) { p ->
-                        ListItem(
-                            headlineContent = { Text(p.name) },
-                            supportingContent = {
-                                Text(if (p.trackCount == 1) "1 song" else "${p.trackCount} songs")
-                            },
-                            modifier = Modifier.clickable {
-                                scope.launch {
-                                    container.library.addToPlaylist(p.id, track.id)
-                                    close()
-                                }
-                            },
-                        )
+                    )
+                }
+                item(key = "new-playlist") {
+                    ListItem(
+                        headlineContent = { Text("New playlist…") },
+                        leadingContent = { Icon(Icons.Filled.Add, null) },
+                        modifier = Modifier.clickable { showNew = true },
+                    )
+                }
+                if (playlists.isNotEmpty()) {
+                    item(key = "playlists-divider") {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     }
+                }
+                items(playlists, key = { "playlist:${it.id}" }) { p ->
+                    ListItem(
+                        headlineContent = { Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = {
+                            Text(if (p.trackCount == 1) "1 song" else "${p.trackCount} songs")
+                        },
+                        modifier = Modifier.clickable {
+                            scope.launch {
+                                container.library.addToPlaylist(p.id, track.id)
+                                close()
+                            }
+                        },
+                    )
                 }
             }
         }
+    }
+
+    if (showNew) {
+        NewPlaylistDialog(
+            onCreate = { name ->
+                showNew = false
+                scope.launch {
+                    val id = container.library.createPlaylist(name)
+                    if (id > 0) container.library.addToPlaylist(id, track.id)
+                    close()
+                }
+            },
+            onDismiss = { showNew = false },
+        )
     }
 
     if (showEdit) {
@@ -665,6 +771,11 @@ fun TrackActionsSheet(
 
 private data class PendingEdit(val title: String, val artist: String, val album: String, val genre: String)
 
+private val PendingEditSaver = listSaver<PendingEdit?, String>(
+    save = { e -> if (e == null) emptyList() else listOf(e.title, e.artist, e.album, e.genre) },
+    restore = { list -> if (list.size == 4) PendingEdit(list[0], list[1], list[2], list[3]) else null },
+)
+
 @Composable
 private fun EditMetadataDialog(
     container: AppContainer,
@@ -672,25 +783,28 @@ private fun EditMetadataDialog(
     onDismiss: () -> Unit,
     onSave: (String, String, String, String) -> Unit,
 ) {
-    var title by remember { mutableStateOf(track.title) }
-    var artist by remember { mutableStateOf(track.artistName) }
-    var album by remember { mutableStateOf(track.albumName) }
-    var genre by remember { mutableStateOf("") }
-    var showLyrics by remember { mutableStateOf(false) }
+    var title by rememberSaveable(track.id) { mutableStateOf(track.title) }
+    var artist by rememberSaveable(track.id) { mutableStateOf(track.artistName) }
+    var album by rememberSaveable(track.id) { mutableStateOf(track.albumName) }
+    var genre by rememberSaveable(track.id) { mutableStateOf("") }
+    var genreLoaded by rememberSaveable(track.id) { mutableStateOf(false) }
+    var showLyrics by rememberSaveable(track.id) { mutableStateOf(false) }
     // Genre lives only in the file (no DB column); read the current value once.
     LaunchedEffect(track.id) {
+        if (genreLoaded) return@LaunchedEffect
         genre = withContext(Dispatchers.IO) {
             runCatching {
-                val uri = track.path?.let { android.net.Uri.parse(it) } ?: return@runCatching ""
+                val uri = track.path?.toUri() ?: return@runCatching ""
                 container.library.readFileGenre(uri)
             }.getOrDefault("")
         }
+        genreLoaded = true
     }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit metadata") },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true)
                 OutlinedTextField(artist, { artist = it }, label = { Text("Artist") }, singleLine = true)
                 OutlinedTextField(album, { album = it }, label = { Text("Album") }, singleLine = true)
@@ -713,11 +827,17 @@ private fun EditMetadataDialog(
 @Composable
 private fun LyricsEditorDialog(container: AppContainer, track: TrackEntity, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    var text by remember { mutableStateOf("") }
-    var loaded by remember { mutableStateOf(false) }
-    var loadFailed by remember { mutableStateOf(false) }
+    val snackbarScope = remember(context, lifecycleOwner) {
+        (context.hostActivity() as? LifecycleOwner)?.lifecycleScope ?: lifecycleOwner.lifecycleScope
+    }
+    val feedback = LocalDownloadFeedback.current
+    var text by rememberSaveable(track.id) { mutableStateOf("") }
+    var loaded by rememberSaveable(track.id) { mutableStateOf(false) }
+    var loadFailed by rememberSaveable(track.id) { mutableStateOf(false) }
     LaunchedEffect(track.id) {
+        if (loaded) return@LaunchedEffect
         runCatching {
             withContext(Dispatchers.IO) {
                 container.database.lyricsDao().byTrackId(track.id)?.syncedLrc.orEmpty()
@@ -725,6 +845,7 @@ private fun LyricsEditorDialog(container: AppContainer, track: TrackEntity, onDi
         }.onSuccess {
             text = it
             loaded = true
+            loadFailed = false
         }.onFailure { loadFailed = true }
     }
     AlertDialog(
@@ -744,6 +865,7 @@ private fun LyricsEditorDialog(container: AppContainer, track: TrackEntity, onDi
                 },
                 enabled = loaded,
                 minLines = 6,
+                maxLines = 12,
             )
         },
         confirmButton = {
@@ -754,7 +876,7 @@ private fun LyricsEditorDialog(container: AppContainer, track: TrackEntity, onDi
                 onClick = {
                     scope.launch {
                         container.library.saveUserLyrics(track.id, text)
-                        Toast.makeText(context, "Lyrics saved", Toast.LENGTH_SHORT).show()
+                        snackbarScope.launch { feedback.snackbar.showSnackbar("Lyrics saved") }
                         onDismiss()
                     }
                 },
@@ -797,7 +919,7 @@ private fun EmptyLibrary(granted: Boolean, deniedForever: Boolean, onGrant: () -
 }
 
 @Composable
-private fun songsTab(
+private fun SongsTab(
     container: AppContainer,
     onArtistClick: (String) -> Unit,
     onAlbumClick: (String) -> Unit,
@@ -858,7 +980,7 @@ private fun songsTab(
 
     var sort by remember { mutableStateOf(container.prefs.songSort) }
     var ascending by remember { mutableStateOf(container.prefs.songSortAscending) }
-    var sortMenu by remember { mutableStateOf(false) }
+    var sortMenu by rememberSaveable { mutableStateOf(false) }
     // cachedIn lives INSIDE remember: called inline during composition it would
     // return a new Flow instance every recomposition, restarting the pager
     // collection (and its refresh) in a loop — refresh would never settle.
@@ -887,126 +1009,181 @@ private fun songsTab(
         return
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "$songCount song" + if (songCount == 1) "" else "s",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            androidx.compose.material3.TextButton(onClick = { sortMenu = true }) {
-                Icon(Icons.Filled.Sort, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                val sortLabel = when (sort) {
-                    com.cadence.music.data.prefs.Prefs.SongSort.TITLE -> "Title"
-                    com.cadence.music.data.prefs.Prefs.SongSort.ARTIST -> "Artist"
-                    com.cadence.music.data.prefs.Prefs.SongSort.ALBUM -> "Album"
-                    com.cadence.music.data.prefs.Prefs.SongSort.DURATION -> "Duration"
-                    com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_ADDED -> "Recently added"
-                    com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_PLAYED -> "Recently played"
-                    com.cadence.music.data.prefs.Prefs.SongSort.MOST_PLAYED -> "Most played"
-                }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 960.dp).fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    sortLabel + if (ascending) " ↑" else " ↓",
+                    "$songCount song" + if (songCount == 1) "" else "s",
                     style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.semantics {
-                        contentDescription =
-                            "Sort by $sortLabel, ${if (ascending) "ascending" else "descending"}"
-                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-            androidx.compose.material3.DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                listOf(
-                    com.cadence.music.data.prefs.Prefs.SongSort.TITLE to "Title",
-                    com.cadence.music.data.prefs.Prefs.SongSort.ARTIST to "Artist",
-                    com.cadence.music.data.prefs.Prefs.SongSort.ALBUM to "Album",
-                    com.cadence.music.data.prefs.Prefs.SongSort.DURATION to "Duration",
-                    com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_ADDED to "Recently added",
-                    com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_PLAYED to "Recently played",
-                    com.cadence.music.data.prefs.Prefs.SongSort.MOST_PLAYED to "Most played",
-                ).forEach { (s, label) ->
-                    androidx.compose.material3.DropdownMenuItem(
-                        text = { Text(if (s == sort) "✓ $label" else label) },
-                        onClick = {
-                            sort = s
-                            container.prefs.songSort = s
+                Box {
+                    val sortLabel = when (sort) {
+                        com.cadence.music.data.prefs.Prefs.SongSort.TITLE -> "Title"
+                        com.cadence.music.data.prefs.Prefs.SongSort.ARTIST -> "Artist"
+                        com.cadence.music.data.prefs.Prefs.SongSort.ALBUM -> "Album"
+                        com.cadence.music.data.prefs.Prefs.SongSort.DURATION -> "Duration"
+                        com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_ADDED -> "Recently added"
+                        com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_PLAYED -> "Recently played"
+                        com.cadence.music.data.prefs.Prefs.SongSort.MOST_PLAYED -> "Most played"
+                    }
+                    TextButton(
+                        onClick = { sortMenu = true },
+                        modifier = Modifier.semantics(mergeDescendants = true) {
+                            contentDescription =
+                                "Sort by $sortLabel, ${if (ascending) "ascending" else "descending"}"
                         },
-                    )
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(sortLabel, style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.size(4.dp))
+                        Icon(
+                            if (ascending) Icons.Filled.ArrowUpward else Icons.Filled.ArrowDownward,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                        listOf(
+                            com.cadence.music.data.prefs.Prefs.SongSort.TITLE to "Title",
+                            com.cadence.music.data.prefs.Prefs.SongSort.ARTIST to "Artist",
+                            com.cadence.music.data.prefs.Prefs.SongSort.ALBUM to "Album",
+                            com.cadence.music.data.prefs.Prefs.SongSort.DURATION to "Duration",
+                            com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_ADDED to "Recently added",
+                            com.cadence.music.data.prefs.Prefs.SongSort.RECENTLY_PLAYED to "Recently played",
+                            com.cadence.music.data.prefs.Prefs.SongSort.MOST_PLAYED to "Most played",
+                        ).forEach { (s, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                leadingIcon = {
+                                    if (s == sort) {
+                                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    } else {
+                                        Spacer(Modifier.size(18.dp))
+                                    }
+                                },
+                                onClick = {
+                                    sort = s
+                                    container.prefs.songSort = s
+                                    sortMenu = false
+                                },
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Ascending") },
+                            leadingIcon = {
+                                if (ascending) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Spacer(Modifier.size(18.dp))
+                                }
+                            },
+                            onClick = {
+                                ascending = true
+                                container.prefs.songSortAscending = true
+                                sortMenu = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Descending") },
+                            leadingIcon = {
+                                if (!ascending) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Spacer(Modifier.size(18.dp))
+                                }
+                            },
+                            onClick = {
+                                ascending = false
+                                container.prefs.songSortAscending = false
+                                sortMenu = false
+                            },
+                        )
+                    }
                 }
-                HorizontalDivider()
-                androidx.compose.material3.DropdownMenuItem(
-                    text = { Text(if (ascending) "Ascending ✓" else "Descending ✓") },
-                    onClick = {
-                        ascending = !ascending
-                        container.prefs.songSortAscending = ascending
-                    },
-                )
             }
-        }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            state = listState,
-            contentPadding = PaddingValues(bottom = 88.dp),
-        ) {
-            items(
-                count = pagingItems.itemCount,
-                key = pagingItems.itemKey { it.id },
-            ) { i ->
-                pagingItems[i]?.let { track ->
-                    TrackRow(
-                        container,
-                        track,
-                        onArtistClick,
-                        onAlbumClick,
-                        downloadRow = downloadRowsByKey["${track.sourceId}:${track.serverId}"],
-                    ) { player.playNow(listOf(track.toTrack())) }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                state = listState,
+                contentPadding = PaddingValues(bottom = 88.dp),
+            ) {
+                items(
+                    count = pagingItems.itemCount,
+                    key = pagingItems.itemKey { it.id },
+                ) { i ->
+                    pagingItems[i]?.let { track ->
+                        TrackRow(
+                            container,
+                            track,
+                            onArtistClick,
+                            onAlbumClick,
+                            downloadRow = downloadRowsByKey["${track.sourceId}:${track.serverId}"],
+                        ) { player.playNow(listOf(track.toTrack())) }
+                    }
                 }
-            }
-            when (pagingItems.loadState.refresh) {
-                is LoadState.Loading -> if (pagingItems.itemCount == 0) {
-                    item { Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    } }
+                when (pagingItems.loadState.refresh) {
+                    is LoadState.Loading -> if (pagingItems.itemCount == 0) {
+                        item { Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        } }
+                    }
+                    is LoadState.Error -> if (pagingItems.itemCount == 0) {
+                        item { Text(
+                            "Couldn't load songs.",
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(32.dp),
+                        ) }
+                    }
+                    else -> Unit
                 }
-                is LoadState.Error -> if (pagingItems.itemCount == 0) {
-                    item { Text(
-                        "Couldn't load songs.",
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(32.dp),
-                    ) }
-                }
-                else -> Unit
             }
         }
     }
 }
 
 @Composable
-private fun albumsTab(
-    albums: List<com.cadence.music.data.db.AlbumGroup>,
+private fun AlbumsTab(
     container: AppContainer,
     onAlbumClick: (String) -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
 ) {
+    val context = LocalContext.current
+    val albums by container.library.albumGroups()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val coverTracks by container.library.observeAlbumCoverTracks()
+        .collectAsStateWithLifecycle(initialValue = emptyMap())
+    val screenWidth = windowWidthDp()
+    val minCellSize = when {
+        screenWidth >= 840.dp -> 168.dp
+        screenWidth >= 600.dp -> 148.dp
+        else -> 104.dp
+    }
+    val horizontalPad = if (screenWidth >= 600.dp) 20.dp else 12.dp
+
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(104.dp),
+        columns = GridCells.Adaptive(minCellSize),
+        state = gridState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = horizontalPad, end = horizontalPad, top = 12.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (screenWidth >= 600.dp) 16.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         items(albums, key = { it.norm }) { album ->
-            val art by produceState<String?>(null, album.norm) {
-                value = container.library.tracksByAlbumNorm(album.norm).firstOrNull()
-                    ?.let { container.artResolver.urlFor(it) }
+            val coverTrack = coverTracks[album.norm]
+            val art by produceState<Any?>(null, coverTrack?.id, coverTrack?.albumKey, coverTrack?.albumMediaId) {
+                value = coverTrack?.let { resolveTrackArtModel(context, container, it) }
             }
             Column(Modifier.clickable { if (album.norm.isNotBlank()) onAlbumClick(album.norm) }) {
                 AsyncImage(
                     model = art,
                     contentDescription = album.name,
+                    contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
@@ -1017,6 +1194,7 @@ private fun albumsTab(
                     album.name,
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 6.dp),
                 )
                 Text(
@@ -1024,6 +1202,7 @@ private fun albumsTab(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1031,11 +1210,31 @@ private fun albumsTab(
 }
 
 @Composable
-private fun artistsTab(tiles: List<ArtistTile>, onArtistClick: (String) -> Unit) {
+private fun ArtistsTab(
+    container: AppContainer,
+    onArtistClick: (String) -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
+) {
+    val tiles by container.library.artistTiles()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val screenWidth = windowWidthDp()
+    val minCellSize = when {
+        screenWidth >= 840.dp -> 156.dp
+        screenWidth >= 600.dp -> 136.dp
+        else -> 104.dp
+    }
+    val avatarSize = when {
+        screenWidth >= 840.dp -> 116.dp
+        screenWidth >= 600.dp -> 104.dp
+        else -> 88.dp
+    }
+    val horizontalPad = if (screenWidth >= 600.dp) 24.dp else 16.dp
+
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(104.dp),
+        columns = GridCells.Adaptive(minCellSize),
+        state = gridState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = horizontalPad, end = horizontalPad, top = 16.dp, bottom = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -1049,7 +1248,7 @@ private fun artistsTab(tiles: List<ArtistTile>, onArtistClick: (String) -> Unit)
                 if (tile.imageUrl == null) {
                     Box(
                         modifier = Modifier
-                            .size(88.dp)
+                            .size(avatarSize)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.primaryContainer),
                         contentAlignment = Alignment.Center,
@@ -1066,7 +1265,7 @@ private fun artistsTab(tiles: List<ArtistTile>, onArtistClick: (String) -> Unit)
                         contentDescription = tile.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(88.dp)
+                            .size(avatarSize)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     )
@@ -1143,7 +1342,7 @@ fun SourceFilterBar(
 
     LazyRow(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1156,7 +1355,7 @@ fun SourceFilterBar(
                 leadingIcon = {
                     Icon(
                         Icons.Filled.Smartphone,
-                        contentDescription = "Local storage",
+                        contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
                 },
@@ -1181,6 +1380,7 @@ fun SourceFilterBar(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         showMenu = true
                     },
+                    onLongClickLabel = "Configure Downloaded Only",
                     label = {
                         Text(
                             text = if (isOfflineOnly) "$displayName (Offline)" else displayName,
@@ -1246,11 +1446,12 @@ fun SourceFilterBar(
 private fun SourceChip(
     selected: Boolean,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
     label: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
     leadingIcon: @Composable (() -> Unit)? = null,
     trailingIcon: @Composable (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val containerColor by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1267,29 +1468,42 @@ private fun SourceChip(
         animationSpec = tween(durationMillis = 200),
         label = "chipBorder",
     )
+    val interactionSource = remember { MutableInteractionSource() }
 
-    Surface(
-        color = containerColor,
-        contentColor = contentColor,
-        shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, borderColor),
+    Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Checkbox,
                 onClick = onClick,
                 onLongClick = onLongClick,
-            ),
+                onLongClickLabel = onLongClickLabel,
+            )
+            .semantics { this.selected = selected },
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+            color = containerColor,
+            contentColor = contentColor,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, borderColor),
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .indication(interactionSource, ripple()),
         ) {
-            leadingIcon?.invoke()
-            androidx.compose.material3.ProvideTextStyle(value = MaterialTheme.typography.labelLarge) {
-                label()
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                leadingIcon?.invoke()
+                androidx.compose.material3.ProvideTextStyle(value = MaterialTheme.typography.labelLarge) {
+                    label()
+                }
+                trailingIcon?.invoke()
             }
-            trailingIcon?.invoke()
         }
     }
 }
