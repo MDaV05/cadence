@@ -5,7 +5,6 @@ import com.cadence.music.data.db.DownloadEntity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Byte-weighted snapshot of the active download scope.
@@ -156,35 +155,28 @@ internal class DrainLock(
 ) {
     private val mutex = Mutex()
     private val rescheduleOnRelease = AtomicBoolean(false)
-    private val waiters = AtomicInteger(0)
 
     val isHeld: Boolean get() = mutex.isLocked
-    val hasWaiters: Boolean get() = waiters.get() > 0
 
     suspend fun acquireOrRequestReschedule(): Boolean {
         if (mutex.tryLock()) {
             rescheduleOnRelease.set(false)
             return true
         }
-        waiters.incrementAndGet()
-        try {
-            val deadline = System.currentTimeMillis() + waitTimeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                delay(pollStepMs)
-                if (mutex.tryLock()) {
-                    rescheduleOnRelease.set(false)
-                    return true
-                }
-            }
-            rescheduleOnRelease.set(true)
+        val deadline = System.currentTimeMillis() + waitTimeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(pollStepMs)
             if (mutex.tryLock()) {
                 rescheduleOnRelease.set(false)
                 return true
             }
-            return false
-        } finally {
-            waiters.decrementAndGet()
         }
+        rescheduleOnRelease.set(true)
+        if (mutex.tryLock()) {
+            rescheduleOnRelease.set(false)
+            return true
+        }
+        return false
     }
 
     /** Releases the drain lock and returns `true` if a timed-out waiter requested reschedule. */

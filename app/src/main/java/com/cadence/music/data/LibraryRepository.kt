@@ -707,17 +707,28 @@ class LibraryRepository(
         val staleAlbums = db.albumDao().observeAll().first().filter { unknown(it.serverId) }
         val staleDownloads = db.downloadDao().observeAll().first().filter { unknown(it.trackServerId) }
         if (staleTracks.isEmpty() && staleAlbums.isEmpty() && staleDownloads.isEmpty()) return
+        deleteTracksAndCleanup(staleTracks) {
+            staleAlbums.forEach { db.albumDao().deleteByServerId(it.serverId) }
+            staleDownloads.forEach { db.downloadDao().delete(it.trackServerId, it.sourceId) }
+        }
+    }
+
+    private suspend fun deleteTracksAndCleanup(
+        tracks: List<TrackEntity>,
+        extraInTx: suspend () -> Unit = {},
+    ) {
         val orphanCovers = db.withTransaction {
-            staleTracks.forEach { t ->
-                if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
-                    runCatching { java.io.File(java.net.URI(t.path)).delete() }
-                }
+            tracks.forEach { t ->
                 db.downloadDao().delete(t.serverId, t.sourceId)
                 db.trackDao().delete(t)
             }
-            staleAlbums.forEach { db.albumDao().deleteByServerId(it.serverId) }
-            staleDownloads.forEach { db.downloadDao().delete(it.trackServerId, it.sourceId) }
+            extraInTx()
             cleanupOrphanedTrackDataInTx()
+        }
+        tracks.forEach { t ->
+            if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
+                fileFromPath(t.path)?.let { runCatching { it.delete() } }
+            }
         }
         deleteOrphanCoverFiles(orphanCovers)
     }
@@ -891,17 +902,7 @@ class LibraryRepository(
             if (albumError == null) {
                 val trulyRemoved = candidateRemovedTracks.filter { it.serverId !in seenTrackServerIds }
                 if (trulyRemoved.isNotEmpty()) {
-                    val orphanCovers = db.withTransaction {
-                        trulyRemoved.forEach { t ->
-                            if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
-                                runCatching { java.io.File(java.net.URI(t.path)).delete() }
-                            }
-                            db.downloadDao().delete(t.serverId, t.sourceId)
-                            db.trackDao().delete(t)
-                        }
-                        cleanupOrphanedTrackDataInTx()
-                    }
-                    deleteOrphanCoverFiles(orphanCovers)
+                    deleteTracksAndCleanup(trulyRemoved)
                 }
             }
         }
@@ -950,18 +951,9 @@ class LibraryRepository(
         val gone = knownKeys - remoteKeys
         if (gone.isEmpty()) return
         val staleTracks = gone.flatMap { db.trackDao().byAlbumKey(it) }
-        val orphanCovers = db.withTransaction {
-            staleTracks.forEach { t ->
-                if (t.sourceId != "local" && t.path?.startsWith("file:") == true) {
-                    runCatching { java.io.File(java.net.URI(t.path)).delete() }
-                }
-                db.downloadDao().delete(t.serverId, t.sourceId)
-                db.trackDao().delete(t)
-            }
+        deleteTracksAndCleanup(staleTracks) {
             gone.forEach { db.albumDao().deleteByServerId(it) }
-            cleanupOrphanedTrackDataInTx()
         }
-        deleteOrphanCoverFiles(orphanCovers)
     }
 
     // ---- Playlists ----
@@ -1125,28 +1117,50 @@ class LibraryRepository(
      */
     suspend fun recoverDownloadQueue(): Int = withContext(Dispatchers.IO) {
         val dir = java.io.File(context.filesDir, "downloads")
-        var requeued = 0
-        for (row in db.downloadDao().byStatus(DownloadStatus.RUNNING)) {
-            val track = db.trackDao().byServerId(row.trackServerId)
-            if (track == null || track.sourceId != row.sourceId) {
-                deletePartialDownloadFiles(dir, row.sourceId, row.trackServerId)
-                db.downloadDao().delete(row.trackServerId, row.sourceId)
-                continue
-            }
-            if (com.cadence.music.data.downloads.DownloadWorker.isActive(track.id)) continue
-            db.downloadDao().update(
-                row.trackServerId,
-                row.sourceId,
-                DownloadStatus.QUEUED,
-                row.bytesDone,
-                row.totalBytes,
-                null,
-                row.attempts,
-            )
-            requeued++
+        val running = db.downloadDao().byStatus(DownloadStatus.RUNNING)
+        val requeued = if (running.isEmpty()) 0 else {
+            val tracksByKey = running.groupBy { it.sourceId }
+                .flatMap { (src, rows) ->
+                    rows.map { it.trackServerId }.distinct().chunked(500)
+                        .flatMap { db.trackDao().bySourceAndServerIds(src, it) }
+                }
+                .associateBy { "${it.sourceId}:${it.serverId}" }
+            requeueRunningDownloads(dir, running, tracksByKey).second
         }
         if (db.downloadDao().queuedCount() > 0) DownloadScheduler.start(context, prefs)
         requeued
+    }
+
+    private suspend fun requeueRunningDownloads(
+        dir: java.io.File,
+        running: List<DownloadEntity>,
+        tracksByKey: Map<String, TrackEntity>,
+    ): Pair<Int, Int> {
+        var requeued = 0
+        val repaired = repairRunningDownloads(
+            running = running,
+            tracksByKey = tracksByKey,
+            isActive = { com.cadence.music.data.downloads.DownloadWorker.isActive(it) },
+            onOrphan = { row ->
+                deletePartialDownloadFiles(dir, row.sourceId, row.trackServerId)
+                db.downloadDao().delete(row.trackServerId, row.sourceId)
+            },
+            onRequeue = { row ->
+                // An interrupted row keeps its resumable partial; the queue picks it
+                // up again instead of forcing the user to find and retry it manually.
+                db.downloadDao().update(
+                    row.trackServerId,
+                    row.sourceId,
+                    DownloadStatus.QUEUED,
+                    row.bytesDone,
+                    row.totalBytes,
+                    null,
+                    row.attempts,
+                )
+                requeued++
+            },
+        )
+        return repaired to requeued
     }
 
     /** Re-applies the Wi-Fi policy after the user flips the setting. */
@@ -1202,26 +1216,7 @@ class LibraryRepository(
         val done = db.downloadDao().byStatus(DownloadStatus.DONE)
         val running = db.downloadDao().byStatus(DownloadStatus.RUNNING)
 
-        repaired += repairRunningDownloads(
-            running = running,
-            tracksByKey = allTracks,
-            isActive = { com.cadence.music.data.downloads.DownloadWorker.isActive(it) },
-            onOrphan = { row ->
-                deletePartialDownloadFiles(dir, row.sourceId, row.trackServerId)
-                db.downloadDao().delete(row.trackServerId, row.sourceId)
-            },
-            onRequeue = { row ->
-                // An interrupted row keeps its resumable partial; the queue picks it
-                // up again instead of forcing the user to find and retry it manually.
-                db.downloadDao().upsert(
-                    row.copy(
-                        status = DownloadStatus.QUEUED,
-                        updatedAt = System.currentTimeMillis(),
-                        errorText = null,
-                    )
-                )
-            },
-        )
+        repaired += requeueRunningDownloads(dir, running, allTracks).first
 
         for (row in done) {
             val track = allTracks["${row.sourceId}:${row.trackServerId}"]

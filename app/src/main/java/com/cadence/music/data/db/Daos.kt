@@ -97,9 +97,6 @@ interface TrackDao {
     @RawQuery(observedEntities = [TrackEntity::class])
     fun observeAlbumGroupsFor(query: SupportSQLiteQuery): Flow<List<AlbumGroup>>
 
-    @Query("SELECT * FROM tracks WHERE playCount > 0 ORDER BY playCount DESC, lastPlayed DESC LIMIT 10")
-    suspend fun mostPlayed(): List<TrackEntity>
-
     /** Five most-played tracks for the stats screen. */
     @Query("SELECT * FROM tracks WHERE playCount > 0 ORDER BY playCount DESC, lastPlayed DESC LIMIT 5")
     suspend fun topSongs(): List<TrackEntity>
@@ -111,9 +108,6 @@ interface TrackDao {
             "GROUP BY genre ORDER BY plays DESC LIMIT 5"
     )
     suspend fun topGenres(): List<GenrePlays>
-
-    @Query("SELECT * FROM tracks WHERE lastPlayed IS NOT NULL ORDER BY lastPlayed DESC LIMIT 10")
-    suspend fun recentlyPlayed(): List<TrackEntity>
 
     /** Liked ("starred") tracks, newest play first — backs the Liked Songs view. */
     @Query("SELECT * FROM tracks WHERE starred = 1 ORDER BY lastPlayed DESC")
@@ -133,9 +127,6 @@ interface TrackDao {
             "GROUP BY artistName ORDER BY plays DESC, name COLLATE NOCASE LIMIT 5"
     )
     suspend fun topArtists(): List<ArtistPlays>
-
-    @Query("SELECT * FROM tracks ORDER BY id DESC LIMIT 10")
-    suspend fun recentlyAdded(): List<TrackEntity>
 
     // Smart playlist presets: live queries over the tracks table, each capped
     // at 100 rows — the query IS the playlist, nothing is stored. Counts apply
@@ -369,20 +360,6 @@ interface DownloadDao {
     /** Keeps a download row attached to its track when a sync learns a new server id. */
     @Query("UPDATE downloads SET trackServerId = :newId WHERE trackServerId = :oldId AND sourceId = :sourceId")
     suspend fun renameTrack(oldId: String, newId: String, sourceId: String)
-
-    /** Download rows whose track no longer exists (stale ids after a server-side rescan). */
-    @Query(
-        "SELECT * FROM downloads WHERE NOT EXISTS (" +
-            "SELECT 1 FROM tracks t WHERE t.serverId = downloads.trackServerId AND t.sourceId = downloads.sourceId)"
-    )
-    suspend fun findOrphans(): List<DownloadEntity>
-
-    /** Drops rows whose track no longer exists (stale ids after a server-side rescan). */
-    @Query(
-        "DELETE FROM downloads WHERE NOT EXISTS (" +
-            "SELECT 1 FROM tracks t WHERE t.serverId = downloads.trackServerId AND t.sourceId = downloads.sourceId)"
-    )
-    suspend fun deleteOrphans(): Int
 }
 
 @Dao

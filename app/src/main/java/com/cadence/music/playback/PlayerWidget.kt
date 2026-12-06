@@ -275,21 +275,6 @@ class PlayerWidget : AppWidgetProvider() {
             return CenterCropTransform(scale, dx, dy)
         }
 
-        internal fun roundBitmap(src: Bitmap, cornerRadiusPx: Float): Bitmap {
-            return try {
-                val output = createBitmap(src.width, src.height)
-                val canvas = Canvas(output)
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-                val shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                paint.shader = shader
-                val rect = RectF(0f, 0f, src.width.toFloat(), src.height.toFloat())
-                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, paint)
-                output
-            } catch (_: Exception) {
-                src
-            }
-        }
-
         internal fun roundSquareBitmap(src: Bitmap, targetSizePx: Int, cornerRadiusPx: Float): Bitmap {
             if (targetSizePx <= 0 || src.width <= 0 || src.height <= 0) return src
             return try {
