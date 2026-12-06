@@ -176,27 +176,27 @@ class TelegramManager internal constructor(
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 scope.launch {
-                    val (dbDir, filesDir) = tdDirsProvider()
-                    dbDir.mkdirs()
-                    filesDir.mkdirs()
-                    val params = TdApi.SetTdlibParameters().apply {
-                        useTestDc = false
-                        databaseDirectory = dbDir.absolutePath
-                        filesDirectory = filesDir.absolutePath
-                        databaseEncryptionKey = byteArrayOf()
-                        useFileDatabase = true
-                        useChatInfoDatabase = true
-                        useMessageDatabase = true
-                        useSecretChats = false
-                        // Official Telegram Android app API credentials (safe and standard for open source clients)
-                        apiId = 94575
-                        apiHash = "a3406de8d171bb422bb6ddf3bbd800e2"
-                        systemLanguageCode = "en"
-                        deviceModel = "Android " + Build.MODEL
-                        systemVersion = Build.VERSION.RELEASE ?: "Unknown"
-                        applicationVersion = "0.14.1"
-                    }
                     try {
+                        val (dbDir, filesDir) = tdDirsProvider()
+                        dbDir.mkdirs()
+                        filesDir.mkdirs()
+                        val params = TdApi.SetTdlibParameters().apply {
+                            useTestDc = false
+                            databaseDirectory = dbDir.absolutePath
+                            filesDirectory = filesDir.absolutePath
+                            databaseEncryptionKey = byteArrayOf()
+                            useFileDatabase = true
+                            useChatInfoDatabase = true
+                            useMessageDatabase = true
+                            useSecretChats = false
+                            // Official Telegram Android app API credentials (safe and standard for open source clients)
+                            apiId = 94575
+                            apiHash = "a3406de8d171bb422bb6ddf3bbd800e2"
+                            systemLanguageCode = "en"
+                            deviceModel = "Android " + Build.MODEL
+                            systemVersion = Build.VERSION.RELEASE ?: "Unknown"
+                            applicationVersion = "0.14.1"
+                        }
                         send(params)
                     } catch (t: Throwable) {
                         if (t is CancellationException && t !is TimeoutCancellationException) throw t

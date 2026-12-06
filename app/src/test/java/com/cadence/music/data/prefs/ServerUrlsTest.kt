@@ -73,6 +73,22 @@ class ServerUrlsTest {
     }
 
     @Test
+    fun `bale entries allow blank url and sanitize non-blank url`() {
+        val blank = ServerEntry(id = "b1", type = ServerType.BALE, url = "", user = "Bale Channel", token = "123:tok")
+        assertEquals(blank, sanitizeEntry(blank))
+
+        val https = blank.copy(url = "  https://tapi.bale.ai  ")
+        assertEquals("https://tapi.bale.ai", sanitizeEntry(https)?.url)
+
+        val schemeless = blank.copy(url = "bale.example.local:8443")
+        assertEquals("http://bale.example.local:8443", sanitizeEntry(schemeless)?.url)
+
+        assertNull(sanitizeEntry(blank.copy(url = "file:///etc/passwd")))
+        assertNull(sanitizeEntry(blank.copy(url = "content://media/external/audio/1")))
+        assertNull(sanitizeEntry(blank.copy(url = "javascript:alert(1)://x")))
+    }
+
+    @Test
     fun `non-telegram entries filter by url scheme`() {
         val sub = ServerEntry(id = "s1", type = ServerType.SUBSONIC, url = "192.168.1.5:4533", user = "u")
         assertEquals("http://192.168.1.5:4533", sanitizeEntry(sub)?.url)

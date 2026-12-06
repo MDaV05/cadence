@@ -21,12 +21,18 @@ fun sanitizeServerUrl(raw: String): String? {
 /**
  * Read-side entry filter (R3-05). Telegram entries are exempt: their `url`
  * field holds chat targets ("me", "12345,67890"), not a URL — sanitizing
- * those would corrupt or silently drop the configured library.
+ * those would corrupt or silently drop the configured library. Bale entries
+ * may leave `url` blank (defaulting to https://tapi.bale.ai) or supply an
+ * http(s) custom API base URL.
  */
 fun sanitizeEntry(e: ServerEntry): ServerEntry? {
-    if (e.type == ServerType.TELEGRAM || e.type == ServerType.BALE) return e
-    val url = sanitizeServerUrl(e.url) ?: return null
-    return e.copy(url = url, secondaryUrl = e.secondaryUrl?.let { sanitizeServerUrl(it) })
+    if (e.type == ServerType.TELEGRAM) return e
+    val url = if (e.type == ServerType.BALE && e.url.isBlank()) {
+        e.url
+    } else {
+        sanitizeServerUrl(e.url) ?: return null
+    }
+    return e.copy(url = url, secondaryUrl = e.secondaryUrl?.let(::sanitizeServerUrl))
 }
 
 /**

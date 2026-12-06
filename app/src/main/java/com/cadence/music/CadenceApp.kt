@@ -313,8 +313,8 @@ class AppContainer(app: Application) {
             if (rel == null) Failed() else UpToDate()
         } else {
             val asset = pickApkAsset(rel.assets, rel.tag)
-            // Fails like a missing asset when the download URL is not https-on-github.
-            if (asset == null || !isTrustedReleaseUrl(asset.url)) Failed()
+            // Fails like a missing asset when the release tag or download URL is unsafe.
+            if (asset == null || !isSafeUpdateTag(rel.tag) || !isTrustedReleaseUrl(asset.url)) Failed()
             else Available(rel.tag, asset.url, rel.htmlUrl, rel.body)
         }
         _updateStatus.value = status
