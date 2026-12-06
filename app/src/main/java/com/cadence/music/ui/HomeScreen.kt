@@ -1,10 +1,12 @@
 package com.cadence.music.ui
 
+import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -14,24 +16,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.LibraryMusic
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.ui.unit.sp
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -39,7 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,18 +47,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.cadence.music.AppContainer
 import com.cadence.music.data.db.TrackEntity
-import com.cadence.music.data.mergeTrackList
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 /** Start tab: a greeting, quick tiles, and art-first shelves of your library. */
 @Composable
@@ -76,10 +82,17 @@ fun HomeScreen(
 ) {
     val player = container.player
     val scope = rememberCoroutineScope()
-    var recent by remember { mutableStateOf<List<TrackEntity>>(emptyList()) }
-    var most by remember { mutableStateOf<List<TrackEntity>>(emptyList()) }
-    var added by remember { mutableStateOf<List<TrackEntity>>(emptyList()) }
-    var total by remember { mutableStateOf(0) }
+    val recent by container.library.observeRecentlyPlayed()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val most by container.library.observeMostPlayed()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val added by container.library.observeRecentlyAdded()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val totalCount by container.library.observeTrackCount()
+        .collectAsStateWithLifecycle(initialValue = null)
+    val total = totalCount ?: 0
+    val nowTick = rememberCurrentHourTick()
+    val isWide = windowWidthDp() >= 600.dp
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
 
     LaunchedEffect(reselectTrigger) {
@@ -89,18 +102,6 @@ fun HomeScreen(
             }
             listState.animateScrollToItem(0)
         }
-    }
-
-    // Reload whenever the playing track changes — stats move as you listen.
-    val nowTitle by player.state.collectAsStateWithLifecycle()
-    LaunchedEffect(nowTitle.title) {
-        val dao = container.database.trackDao()
-        // Query off-main, assign on-main: mutating snapshot state from IO misses recomposition.
-        val r = withContext(Dispatchers.IO) { mergeTrackList(dao.recentlyPlayed()) }
-        val m = withContext(Dispatchers.IO) { mergeTrackList(dao.mostPlayed()) }
-        val a = withContext(Dispatchers.IO) { mergeTrackList(dao.recentlyAdded()) }
-        val t = withContext(Dispatchers.IO) { container.library.observeTrackCount().first() }
-        recent = r; most = m; added = a; total = t
     }
 
     // Download rows collected once at the list level, never per item — the
@@ -114,89 +115,156 @@ fun HomeScreen(
     }
 
     Scaffold { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            item { GreetingBanner(total, onShuffleAll = {
-                scope.launch {
-                    val all = withContext(Dispatchers.IO) { container.library.tracks().first() }
-                    container.player.shuffleAll(all.map { it.toTrack() })
-                }
-            }, modifier = Modifier.padding(16.dp)) }
-
-            item {
-                Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QuickTile("Library", Icons.Outlined.LibraryMusic, Modifier.weight(1f), onOpenLibrary)
-                    QuickTile("Playlists", Icons.AutoMirrored.Filled.QueueMusic, Modifier.weight(1f), onOpenPlaylists)
-                }
-            }
-            item {
-                Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QuickTile("Search", Icons.Filled.Search, Modifier.weight(1f), onOpenSearch)
-                    QuickTile("Downloads", Icons.Outlined.Download, Modifier.weight(1f), onOpenDownloads)
-                }
-            }
-
-            if (recent.isNotEmpty()) {
-                item { SectionHeader("Recently played") }
+            LazyColumn(
+                modifier = Modifier
+                    .widthIn(max = 960.dp)
+                    .fillMaxSize(),
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 item {
-                    TrackShelf(container, recent) { track ->
-                        player.playNow(listOf(track.toTrack()))
-                    }
-                }
-            }
-            if (most.isNotEmpty()) {
-                item { SectionHeader("Most played") }
-                items(most, key = { "most:${it.id}" }) { track ->
-                    TrackRow(
-                        container,
-                        track,
-                        onArtistClick,
-                        onAlbumClick,
-                        downloadRow = downloadRowsByKey["${track.sourceId}:${track.serverId}"],
-                    ) {
-                        player.playNow(listOf(track.toTrack()))
-                    }
-                }
-            }
-            if (added.isNotEmpty()) {
-                item { SectionHeader("Recently added") }
-                item {
-                    TrackShelf(container, added) { track ->
-                        player.playNow(listOf(track.toTrack()))
-                    }
-                }
-            }
-
-            if (recent.isEmpty() && most.isEmpty() && added.isEmpty() && total > 0) {
-                item {
-                    Text(
-                        "Play something and your history will show up here.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(32.dp),
+                    GreetingBanner(
+                        total = total,
+                        nowMillis = nowTick,
+                        onShuffleAll = {
+                            scope.launch {
+                                val all = withContext(Dispatchers.IO) { container.library.tracks().first() }
+                                container.player.shuffleAll(all.map { it.toTrack() })
+                            }
+                        },
+                        modifier = Modifier.padding(16.dp),
                     )
                 }
-            }
-            if (total == 0) {
-                item {
-                    Text(
-                        "Your library is empty — connect a server in Settings or grant audio access in Library.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(32.dp),
-                    )
+
+                if (isWide) {
+                    item {
+                        Row(
+                            Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            QuickTile("Library", Icons.Outlined.LibraryMusic, Modifier.weight(1f), onOpenLibrary)
+                            QuickTile("Playlists", Icons.AutoMirrored.Filled.QueueMusic, Modifier.weight(1f), onOpenPlaylists)
+                            QuickTile("Search", Icons.Filled.Search, Modifier.weight(1f), onOpenSearch)
+                            QuickTile("Downloads", Icons.Outlined.Download, Modifier.weight(1f), onOpenDownloads)
+                        }
+                    }
+                } else {
+                    item {
+                        Row(
+                            Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            QuickTile("Library", Icons.Outlined.LibraryMusic, Modifier.weight(1f), onOpenLibrary)
+                            QuickTile("Playlists", Icons.AutoMirrored.Filled.QueueMusic, Modifier.weight(1f), onOpenPlaylists)
+                        }
+                    }
+                    item {
+                        Row(
+                            Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            QuickTile("Search", Icons.Filled.Search, Modifier.weight(1f), onOpenSearch)
+                            QuickTile("Downloads", Icons.Outlined.Download, Modifier.weight(1f), onOpenDownloads)
+                        }
+                    }
                 }
+
+                if (recent.isNotEmpty()) {
+                    item { SectionHeader("Recently played") }
+                    item {
+                        TrackShelf(
+                            container = container,
+                            tracks = recent,
+                            cardWidth = if (isWide) 140.dp else 116.dp,
+                        ) { track ->
+                            player.playNow(listOf(track.toTrack()))
+                        }
+                    }
+                }
+                if (most.isNotEmpty()) {
+                    item { SectionHeader("Most played") }
+                    items(most, key = { "most:${it.id}" }) { track ->
+                        TrackRow(
+                            container,
+                            track,
+                            onArtistClick,
+                            onAlbumClick,
+                            downloadRow = downloadRowsByKey["${track.sourceId}:${track.serverId}"],
+                        ) {
+                            player.playNow(listOf(track.toTrack()))
+                        }
+                    }
+                }
+                if (added.isNotEmpty()) {
+                    item { SectionHeader("Recently added") }
+                    item {
+                        TrackShelf(
+                            container = container,
+                            tracks = added,
+                            cardWidth = if (isWide) 140.dp else 116.dp,
+                        ) { track ->
+                            player.playNow(listOf(track.toTrack()))
+                        }
+                    }
+                }
+
+                if (recent.isEmpty() && most.isEmpty() && added.isEmpty() && total > 0) {
+                    item {
+                        Text(
+                            "Play something and your history will show up here.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(32.dp),
+                        )
+                    }
+                }
+                if (totalCount == 0) {
+                    item {
+                        Text(
+                            "Your library is empty — connect a server in Settings or grant audio access in Library.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(32.dp),
+                        )
+                    }
+                }
+                item { Spacer(Modifier.height(48.dp)) }
             }
-            item { Spacer(Modifier.height(48.dp)) }
         }
     }
 }
 
-private fun greeting(): String {
-    return when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
+@Composable
+private fun rememberCurrentHourTick(): Long {
+    var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LifecycleResumeEffect(Unit) {
+        tick = System.currentTimeMillis()
+        onPauseOrDispose { }
+    }
+    LaunchedEffect(tick) {
+        val nextHour = Calendar.getInstance().apply {
+            timeInMillis = tick
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.HOUR_OF_DAY, 1)
+        }
+        val waitMs = (nextHour.timeInMillis - tick).coerceAtLeast(1_000L)
+        delay(waitMs)
+        tick = System.currentTimeMillis()
+    }
+    return tick
+}
+
+private fun greeting(nowMillis: Long): String {
+    val hour = Calendar.getInstance().apply { timeInMillis = nowMillis }.get(Calendar.HOUR_OF_DAY)
+    return when (hour) {
         in 5..11 -> "Good morning"
         in 12..17 -> "Good afternoon"
         else -> "Good evening"
@@ -204,11 +272,19 @@ private fun greeting(): String {
 }
 
 @Composable
-private fun GreetingBanner(total: Int, onShuffleAll: () -> Unit, modifier: Modifier = Modifier) {
+private fun GreetingBanner(
+    total: Int,
+    nowMillis: Long,
+    onShuffleAll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val skinLayout = com.cadence.music.ui.theme.LocalSkin.current.layout
     if (skinLayout == com.cadence.music.ui.theme.SkinLayout.APPLE) {
-        val dateFormat = remember { SimpleDateFormat("EEEE, MMMM d", Locale.US) }
-        val dateText = remember { dateFormat.format(Date()).uppercase() }
+        val locale = Locale.getDefault()
+        val dateText = remember(nowMillis, locale) {
+            val pattern = DateFormat.getBestDateTimePattern(locale, "EEEEMMMMd")
+            SimpleDateFormat(pattern, locale).format(Date(nowMillis)).uppercase(locale)
+        }
         Column(
             modifier = modifier
                 .fillMaxWidth()
@@ -274,7 +350,7 @@ private fun GreetingBanner(total: Int, onShuffleAll: () -> Unit, modifier: Modif
         ) {
             Column {
                 Text(
-                    greeting(),
+                    greeting(nowMillis),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                 )
@@ -315,43 +391,59 @@ private fun QuickTile(
             .clip(shape)
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(vertical = 18.dp),
+            .padding(horizontal = 12.dp, vertical = 18.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge)
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
 
-/** Horizontal row of square art cards (no text — the art is the label). */
+/** Horizontal row of square art cards with title and artist labels below. */
 @Composable
-private fun TrackShelf(container: AppContainer, tracks: List<TrackEntity>, onPlay: (TrackEntity) -> Unit) {
+private fun TrackShelf(
+    container: AppContainer,
+    tracks: List<TrackEntity>,
+    cardWidth: Dp = 116.dp,
+    onPlay: (TrackEntity) -> Unit,
+) {
     LazyRow(
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(tracks, key = { it.id }) { track ->
-            ShelfCard(container, track) { onPlay(track) }
+            ShelfCard(container, track, cardWidth) { onPlay(track) }
         }
     }
 }
 
 @Composable
-private fun ShelfCard(container: AppContainer, track: TrackEntity, onClick: () -> Unit) {
-    val art by produceState<String?>(null, track.id) {
-        value = withContext(Dispatchers.IO) { container.artResolver.urlFor(track) }
+private fun ShelfCard(
+    container: AppContainer,
+    track: TrackEntity,
+    cardWidth: Dp,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val art by produceState<Any?>(null, track.id, track.albumKey, track.albumMediaId) {
+        value = resolveTrackArtModel(context, container, track)
     }
     Column(
         Modifier
-            .width(116.dp)
+            .width(cardWidth)
             .clickable(onClick = onClick),
     ) {
         AsyncImage(
             model = art,
-            contentDescription = track.title,
+            contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxWidth()
@@ -363,6 +455,7 @@ private fun ShelfCard(container: AppContainer, track: TrackEntity, onClick: () -
             track.title,
             style = MaterialTheme.typography.bodySmall,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
         Text(
@@ -370,6 +463,7 @@ private fun ShelfCard(container: AppContainer, track: TrackEntity, onClick: () -
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
