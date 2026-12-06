@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyRow
@@ -79,7 +80,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.ui.semantics.Role
 import androidx.core.net.toUri
@@ -994,6 +994,19 @@ private fun isHttpsWebUrl(raw: String?): Boolean {
     return parsed.protocol.equals("https", ignoreCase = true) && parsed.host.isNotBlank()
 }
 
+private fun launchActivitySafely(
+    context: Context,
+    intent: Intent,
+    fallbackMessage: String = "No app found to handle this action",
+    onFailure: ((String) -> Unit)? = null,
+) {
+    runCatching { context.startActivity(intent) }
+        .onFailure {
+            if (onFailure != null) onFailure(fallbackMessage)
+            else Toast.makeText(context, fallbackMessage, Toast.LENGTH_SHORT).show()
+        }
+}
+
 @Composable
 private fun InsecureHttpFallbackSection(
     visible: Boolean,
@@ -1005,9 +1018,10 @@ private fun InsecureHttpFallbackSection(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clickable(
+            .toggleable(
+                value = checked,
                 role = Role.Switch,
-                onClick = { onCheckedChange(!checked) },
+                onValueChange = onCheckedChange,
             )
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1250,9 +1264,11 @@ private fun AddServerSheet(
                             Text("Enter this code at plex.tv/link:")
                             Text(plexCode, style = MaterialTheme.typography.headlineMedium)
                             TextButton(onClick = {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://plex.tv/link")),
-                                )
+                                launchActivitySafely(
+                                    context,
+                                    Intent(Intent.ACTION_VIEW, "https://plex.tv/link".toUri()),
+                                    fallbackMessage = "No browser found — open plex.tv/link on another device.",
+                                ) { error = it }
                             }) { Text("Approve at plex.tv/link") }
                         }
                         else -> {
@@ -2600,7 +2616,7 @@ private fun AboutTab(container: AppContainer) {
                             lastTapAvailable = u
                             if (pendingInstall != null && pendingInstall.tag == u.tag) {
                                 container.installIntent(pendingInstall.tag)?.let {
-                                    runCatching { context.startActivity(it) }
+                                    launchActivitySafely(context, it, "Couldn't open installer")
                                 }
                             } else {
                                 startError = null
@@ -2623,7 +2639,7 @@ private fun AboutTab(container: AppContainer) {
                         subtitle = "Download finished — tap to install",
                         onClick = {
                             container.installIntent(pendingInstall.tag)?.let {
-                                runCatching { context.startActivity(it) }
+                                launchActivitySafely(context, it, "Couldn't open installer")
                             }
                         },
                     )
@@ -2656,7 +2672,7 @@ private fun AboutTab(container: AppContainer) {
                     onClick = {
                         val uri = notesUrl.toUri()
                         if (uri.scheme.equals("https", ignoreCase = true)) {
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            launchActivitySafely(context, Intent(Intent.ACTION_VIEW, uri), "No browser found to open link")
                         }
                     },
                 )
@@ -2668,7 +2684,11 @@ private fun AboutTab(container: AppContainer) {
                 title = "GitHub",
                 subtitle = "MDaV05/cadence",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/MDaV05/cadence")))
+                    launchActivitySafely(
+                        context,
+                        Intent(Intent.ACTION_VIEW, "https://github.com/MDaV05/cadence".toUri()),
+                        "No browser found to open link",
+                    )
                 },
             )
         }
@@ -2676,7 +2696,11 @@ private fun AboutTab(container: AppContainer) {
             SettingRow(
                 title = "Report an issue",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/MDaV05/cadence/issues/new")))
+                    launchActivitySafely(
+                        context,
+                        Intent(Intent.ACTION_VIEW, "https://github.com/MDaV05/cadence/issues/new".toUri()),
+                        "No browser found to open link",
+                    )
                 },
             )
         }
