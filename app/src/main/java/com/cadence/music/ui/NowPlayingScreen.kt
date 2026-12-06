@@ -120,6 +120,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
@@ -175,8 +176,8 @@ fun NowPlayingScreen(
     var showFullLyrics by remember { mutableStateOf(false) }
 
     val currentMediaId = state.mediaId.ifEmpty { null }
-        ?: queueSnapshot.getOrNull(queueIdx)?.mediaId
-        ?: player.controller?.currentMediaItem?.mediaId
+        ?: queueSnapshot.getOrNull(queueIdx)?.mediaId?.ifEmpty { null }
+        ?: player.controller?.currentMediaItem?.mediaId?.ifEmpty { null }
     val outerScheme = MaterialTheme.colorScheme
     val outerBg = outerScheme.background
     val outerDark = outerBg.luminance() < 0.5f
@@ -521,10 +522,10 @@ fun NowPlayingScreen(
                                     DropdownMenuItem(
                                         text = { Text("View album") },
                                         leadingIcon = { Icon(Icons.Filled.Album, null) },
-                                        enabled = currentTrack?.albumName?.isNotBlank() == true,
+                                        enabled = currentTrack?.albumNorm?.isNotBlank() == true,
                                         onClick = {
                                             showMenu = false
-                                            currentTrack?.albumName?.let(onAlbumClick)
+                                            currentTrack?.albumNorm?.takeIf { it.isNotBlank() }?.let(onAlbumClick)
                                         }
                                     )
                                     DropdownMenuItem(
@@ -634,24 +635,12 @@ fun NowPlayingScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable(
-                                    enabled = trackArtist != null,
-                                    role = Role.Button,
-                                    onClickLabel = "View artist",
-                                ) { trackArtist?.let(onArtistClick) },
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                trackArtist ?: state.artist,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        ClickableArtistLabel(
+                            text = trackArtist ?: state.artist,
+                            enabled = trackArtist != null,
+                            style = MaterialTheme.typography.bodyMedium,
+                            onClick = { trackArtist?.let(onArtistClick) },
+                        )
                     }
                     if (currentTrack != null) {
                         IconButton(
@@ -773,24 +762,12 @@ fun NowPlayingScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable(
-                                    enabled = trackArtist != null,
-                                    role = Role.Button,
-                                    onClickLabel = "View artist",
-                                ) { trackArtist?.let(onArtistClick) },
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                trackArtist ?: state.artist,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        ClickableArtistLabel(
+                            text = trackArtist ?: state.artist,
+                            enabled = trackArtist != null,
+                            style = MaterialTheme.typography.bodyLarge,
+                            onClick = { trackArtist?.let(onArtistClick) },
+                        )
                     }
                     if (currentTrack != null) {
                         IconButton(
@@ -1051,25 +1028,13 @@ fun NowPlayingScreen(
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable(
-                            enabled = trackArtist != null,
-                            role = Role.Button,
-                            onClickLabel = "View artist",
-                        ) { trackArtist?.let(onArtistClick) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        trackArtist ?: state.artist,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
-                }
+                ClickableArtistLabel(
+                    text = trackArtist ?: state.artist,
+                    enabled = trackArtist != null,
+                    style = MaterialTheme.typography.bodyMedium,
+                    centered = true,
+                    onClick = { trackArtist?.let(onArtistClick) },
+                )
 
                 SeekBar(
                     value = if (duration > 0) position.toFloat() / duration else 0f,
@@ -1852,6 +1817,36 @@ private fun VinylDisc(
                         ),
                     )
                 ),
+        )
+    }
+}
+
+@Composable
+private fun ClickableArtistLabel(
+    text: String,
+    enabled: Boolean,
+    style: TextStyle,
+    centered: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = "View artist",
+                onClick = onClick,
+            ),
+        contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart,
+    ) {
+        Text(
+            text,
+            style = style,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = if (centered) TextAlign.Center else TextAlign.Unspecified,
         )
     }
 }
