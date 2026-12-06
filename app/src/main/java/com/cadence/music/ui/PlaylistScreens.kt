@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,6 +75,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.cadence.music.AppContainer
@@ -274,7 +276,7 @@ fun PlaylistsContent(
                             if (mix.tracks.isNotEmpty()) {
                                 IconButton(
                                     onClick = { container.player.playNow(mix.tracks.map { it.toTrack() }) },
-                                    modifier = Modifier.size(40.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         Icons.Filled.PlayArrow,
@@ -717,7 +719,10 @@ fun PlaylistDetailScreen(container: AppContainer, playlistId: Long, onBack: () -
                                         onClick = {
                                             coverMenu = false
                                             scope.launch {
-                                                coverPath?.let { File(it).delete() }
+                                                val removedPath = coverPath
+                                                if (removedPath != null) {
+                                                    withContext(Dispatchers.IO) { File(removedPath).delete() }
+                                                }
                                                 container.library.setPlaylistCover(playlistId, null)
                                                 reload()
                                             }
@@ -926,14 +931,23 @@ fun LikedSongsScreen(container: AppContainer, onArtistClick: (String) -> Unit = 
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (track.artistName.isNotBlank()) {
-                                    Text(
-                                        track.artistName,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.clickable { onArtistClick(track.artistName) },
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                            .clickable(
+                                                role = Role.Button,
+                                                onClickLabel = "View artist",
+                                            ) { onArtistClick(track.artistName) },
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        Text(
+                                            track.artistName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
