@@ -49,6 +49,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -63,24 +64,26 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
-import com.cadence.music.AppContainer
-import com.cadence.music.data.db.PlaylistTrackRow
-import com.cadence.music.data.db.PlaylistWithCount
-import com.cadence.music.data.downloads.DownloadStatus
-import com.cadence.music.data.db.TrackEntity
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.cadence.music.AppContainer
+import com.cadence.music.data.db.PlaylistTrackRow
+import com.cadence.music.data.db.TrackEntity
+import com.cadence.music.data.downloads.DownloadStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 data class SmartMixItem(
     val title: String,
@@ -163,6 +166,7 @@ fun PlaylistsContent(
     onOpenLiked: () -> Unit = {},
     onOpenSmart: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val playlists by container.library.playlists()
         .collectAsStateWithLifecycle(initialValue = emptyList())
@@ -174,7 +178,7 @@ fun PlaylistsContent(
     val onRepeatTracks = remember(allTracks) { com.cadence.music.data.SmartMixesFilter.filterOnRepeat(allTracks) }
     val forgottenGemsTracks = remember(allTracks) { com.cadence.music.data.SmartMixesFilter.filterForgottenGems(allTracks, thirtyDaysAgo) }
     val deepCutsTracks = remember(allTracks) { com.cadence.music.data.SmartMixesFilter.filterDeepCuts(allTracks) }
-    var selectedMix by remember { mutableStateOf<SmartMixItem?>(null) }
+    var selectedMixTitle by rememberSaveable { mutableStateOf<String?>(null) }
 
     val smartMixes = remember(onRepeatTracks, forgottenGemsTracks, deepCutsTracks) {
         listOf(
@@ -183,14 +187,20 @@ fun PlaylistsContent(
             SmartMixItem("Deep Cuts", "${deepCutsTracks.size} tracks", "Unplayed tracks in your library", Icons.Filled.Shuffle, deepCutsTracks),
         )
     }
+    val selectedMix = remember(smartMixes, selectedMixTitle) {
+        smartMixes.firstOrNull { it.title == selectedMixTitle }
+    }
 
-    var renameTarget by remember { mutableStateOf<PlaylistWithCount?>(null) }
-    var deleteTarget by remember { mutableStateOf<PlaylistWithCount?>(null) }
+    var renameTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var deleteTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val renameTarget = remember(playlists, renameTargetId) { playlists.firstOrNull { it.id == renameTargetId } }
+    val deleteTarget = remember(playlists, deleteTargetId) { playlists.firstOrNull { it.id == deleteTargetId } }
 
     // Rule-based presets: the TrackDao queries are the playlist, nothing is stored.
     val smartPresets = remember { smartPlaylists(container) }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(modifier = Modifier.widthIn(max = 960.dp).fillMaxSize()) {
         // Pinned smart playlist: a live view over the liked flag, not a real
         // playlist row — server stars (Navidrome etc.) appear and disappear here
         // through sync without any import step.
@@ -211,7 +221,7 @@ fun PlaylistsContent(
                 Icon(Icons.Filled.Favorite, null, tint = MaterialTheme.colorScheme.primary)
             }
             Column(Modifier.weight(1f).padding(start = 14.dp)) {
-                Text("Liked Songs", maxLines = 1)
+                Text("Liked Songs", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     if (likedCount == 1) "1 song" else "$likedCount songs",
                     style = MaterialTheme.typography.bodySmall,
@@ -239,7 +249,7 @@ fun PlaylistsContent(
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .width(140.dp)
-                        .clickable { selectedMix = mix },
+                        .clickable { selectedMixTitle = mix.title },
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Row(
@@ -264,7 +274,7 @@ fun PlaylistsContent(
                             if (mix.tracks.isNotEmpty()) {
                                 IconButton(
                                     onClick = { container.player.playNow(mix.tracks.map { it.toTrack() }) },
-                                    modifier = Modifier.size(28.dp),
+                                    modifier = Modifier.size(40.dp),
                                 ) {
                                     Icon(
                                         Icons.Filled.PlayArrow,
@@ -286,13 +296,17 @@ fun PlaylistsContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
             }
         }
 
-        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 88.dp),
+        ) {
             if (playlists.isEmpty()) {
                 // Full-viewport item: smart rows on top, the empty message
                 // centered in the space below — as it was before the Smart
@@ -329,29 +343,30 @@ fun PlaylistsContent(
                     ) {
                         PlaylistCover(container, p.id, p.coverPath, 56.dp, MaterialTheme.shapes.small)
                         Column(Modifier.weight(1f).padding(start = 14.dp)) {
-                            Text(p.name, maxLines = 1)
+                            Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
                                 if (p.trackCount == 1) "1 song" else "${p.trackCount} songs",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        IconButton(onClick = { renameTarget = p }) {
+                        IconButton(onClick = { renameTargetId = p.id }) {
                             Icon(Icons.Filled.Edit, "Rename ${p.name}")
                         }
-                        IconButton(onClick = { deleteTarget = p }) {
+                        IconButton(onClick = { deleteTargetId = p.id }) {
                             Icon(Icons.Filled.Delete, "Delete ${p.name}")
                         }
                     }
                 }
             }
         }
+        }
     }
 
     if (selectedMix != null) {
-        val mix = selectedMix!!
+        val mix = selectedMix
         androidx.compose.material3.ModalBottomSheet(
-            onDismissRequest = { selectedMix = null },
+            onDismissRequest = { selectedMixTitle = null },
         ) {
             Column(
                 Modifier
@@ -376,13 +391,13 @@ fun PlaylistsContent(
                         Row {
                             IconButton(onClick = {
                                 container.player.playNow(mix.tracks.map { it.toTrack() })
-                                selectedMix = null
+                                selectedMixTitle = null
                             }) {
                                 Icon(Icons.Filled.PlayArrow, "Play all", tint = MaterialTheme.colorScheme.primary)
                             }
                             IconButton(onClick = {
                                 container.player.shuffleAll(mix.tracks.map { it.toTrack() })
-                                selectedMix = null
+                                selectedMixTitle = null
                             }) {
                                 Icon(Icons.Filled.Shuffle, "Shuffle", tint = MaterialTheme.colorScheme.primary)
                             }
@@ -407,16 +422,16 @@ fun PlaylistsContent(
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp),
                     ) {
-                        itemsIndexed(mix.tracks) { index, track ->
-                            val art by produceState<String?>(null, track.id) {
-                                value = container.artResolver.urlFor(track)
+                        itemsIndexed(mix.tracks, key = { _, track -> track.id }) { index, track ->
+                            val art by produceState<Any?>(null, track.id, track.albumKey, track.albumMediaId) {
+                                value = resolveTrackArtModel(context, container, track)
                             }
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clickable {
                                         container.player.playNow(mix.tracks.map { it.toTrack() }, index)
-                                        selectedMix = null
+                                        selectedMixTitle = null
                                     }
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -460,21 +475,21 @@ fun PlaylistsContent(
             initialName = p.name,
             confirmLabel = "Rename",
             onCreate = { name ->
-                renameTarget = null
+                renameTargetId = null
                 if (name.isNotBlank()) scope.launch { container.library.renamePlaylist(p.id, name) }
             },
-            onDismiss = { renameTarget = null },
+            onDismiss = { renameTargetId = null },
         )
     }
 
     deleteTarget?.let { p ->
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
+            onDismissRequest = { deleteTargetId = null },
             title = { Text("Delete \"${p.name}\"?") },
             text = { Text("This removes the playlist and its ${p.trackCount} songs from it. The songs themselves stay in your library.") },
             confirmButton = {
                 TextButton(onClick = {
-                    deleteTarget = null
+                    deleteTargetId = null
                     scope.launch {
                         // Drop the uploaded cover file along with the row.
                         container.library.playlist(p.id)?.coverPath?.let { File(it).delete() }
@@ -483,7 +498,7 @@ fun PlaylistsContent(
                 }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { deleteTargetId = null }) { Text("Cancel") }
             },
         )
     }
@@ -524,7 +539,7 @@ private fun SmartPlaylistRow(preset: SmartPlaylist, onClick: () -> Unit) {
             Icon(preset.icon, null, tint = MaterialTheme.colorScheme.primary)
         }
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
-            Text(preset.title, maxLines = 1)
+            Text(preset.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 if (count == 1) "1 track" else "$count tracks",
                 style = MaterialTheme.typography.bodySmall,
@@ -542,7 +557,7 @@ fun NewPlaylistDialog(
     initialName: String = "",
     confirmLabel: String = "Create",
 ) {
-    var name by remember { mutableStateOf(initialName) }
+    var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -563,7 +578,7 @@ fun PlaylistDetailScreen(container: AppContainer, playlistId: Long, onBack: () -
     val feedback = LocalDownloadFeedback.current
     var name by remember(playlistId) { mutableStateOf("") }
     var coverPath by remember(playlistId) { mutableStateOf<String?>(null) }
-    var trackCount by remember(playlistId) { mutableStateOf(0) }
+    var trackCount by remember(playlistId) { mutableIntStateOf(0) }
     var tracks by remember(playlistId) { mutableStateOf(listOf<PlaylistTrackRow>()) }
     var coverMenu by remember { mutableStateOf(false) }
 
@@ -651,7 +666,14 @@ fun PlaylistDetailScreen(container: AppContainer, playlistId: Long, onBack: () -
             )
         },
     ) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+        Box(
+            Modifier.fillMaxSize().padding(padding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 960.dp).fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
             item {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -695,7 +717,7 @@ fun PlaylistDetailScreen(container: AppContainer, playlistId: Long, onBack: () -
                                         onClick = {
                                             coverMenu = false
                                             scope.launch {
-                                                File(coverPath!!).delete()
+                                                coverPath?.let { File(it).delete() }
                                                 container.library.setPlaylistCover(playlistId, null)
                                                 reload()
                                             }
@@ -719,74 +741,89 @@ fun PlaylistDetailScreen(container: AppContainer, playlistId: Long, onBack: () -
             } else {
                 itemsIndexed(tracks, key = { _, entry -> entry.row.id }) { index, entry ->
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                player.playNow(
-                                    tracks.map { it.track.toTrack() },
-                                    startIndex = index,
-                                )
-                            }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(entry.track.title, maxLines = 1)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    player.playNow(
+                                        tracks.map { it.track.toTrack() },
+                                        startIndex = index,
+                                    )
+                                }
+                                .padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    entry.track.artistName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Text(
-                                entry.track.artistName,
+                                formatDuration(entry.track.durationMs),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
                             )
                         }
-                        Text(
-                            formatDuration(entry.track.durationMs),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                         if (entry.track.sourceId != "local") {
                             val downloaded = entry.track.path != null
                             val row = downloadRowsByKey[
                                 "${entry.track.sourceId}:${entry.track.serverId}"
                             ]
-                            DownloadStatusIcon(
-                                status = downloadStatuses[
-                                    "${entry.track.sourceId}:${entry.track.serverId}"
-                                ],
-                                isDownloaded = downloaded,
-                                onDownload = if (!downloaded) {
-                                    {
-                                        enqueueWithFeedback(
-                                            listOf(entry.track), scope, container.library, container.prefs,
-                                            context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                onCancel = if (row != null) {
-                                    { scope.launch { container.library.cancelDownload(row.download, row.track) } }
-                                } else {
-                                    null
-                                },
-                                onRetry = if (row != null) {
-                                    { scope.launch { container.library.retryDownload(row.download, row.track) } }
-                                } else {
-                                    null
-                                },
-                            )
-                        }
-                        IconButton(onClick = {
-                            scope.launch {
-                                container.library.removeFromPlaylist(entry.row.id)
-                                reload()
+                            Box(
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DownloadStatusIcon(
+                                    status = downloadStatuses[
+                                        "${entry.track.sourceId}:${entry.track.serverId}"
+                                    ],
+                                    isDownloaded = downloaded,
+                                    onDownload = if (!downloaded) {
+                                        {
+                                            enqueueWithFeedback(
+                                                listOf(entry.track), scope, container.library, container.prefs,
+                                                context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onCancel = if (row != null) {
+                                        { scope.launch { container.library.cancelDownload(row.download, row.track) } }
+                                    } else {
+                                        null
+                                    },
+                                    onRetry = if (row != null) {
+                                        { scope.launch { container.library.retryDownload(row.download, row.track) } }
+                                    } else {
+                                        null
+                                    },
+                                )
                             }
-                        }) {
-                            Icon(Icons.Filled.Close, "Remove", Modifier.padding(start = 4.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    container.library.removeFromPlaylist(entry.row.id)
+                                    reload()
+                                }
+                            },
+                            modifier = Modifier.padding(end = 4.dp),
+                        ) {
+                            Icon(Icons.Filled.Close, "Remove")
                         }
                     }
                 }
             }
+        }
         }
     }
 }
@@ -814,7 +851,8 @@ fun LikedSongsScreen(container: AppContainer, onArtistClick: (String) -> Unit = 
         }
     }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+    Box(Modifier.fillMaxSize().statusBarsPadding(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 960.dp).fillMaxSize()) {
         Text(
             "Liked Songs",
             style = MaterialTheme.typography.headlineMedium,
@@ -850,77 +888,87 @@ fun LikedSongsScreen(container: AppContainer, onArtistClick: (String) -> Unit = 
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
                 itemsIndexed(liked, key = { _, track -> track.id }) { index, track ->
-                    val art by produceState<String?>(null, track.id) {
-                        value = container.artResolver.urlFor(track)
+                    val art by produceState<Any?>(null, track.id, track.albumKey, track.albumMediaId) {
+                        value = resolveTrackArtModel(context, container, track)
                     }
                     Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                player.playNow(liked.map { it.toTrack() }, index)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
+                        Row(
                             Modifier
-                                .size(44.dp)
-                                .clip(MaterialTheme.shapes.extraSmall)
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                .weight(1f)
+                                .clickable {
+                                    player.playNow(liked.map { it.toTrack() }, index)
+                                }
+                                .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (art != null) {
-                                AsyncImage(
-                                    art,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                            Box(
+                                Modifier
+                                    .size(44.dp)
+                                    .clip(MaterialTheme.shapes.extraSmall)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                            ) {
+                                if (art != null) {
+                                    AsyncImage(
+                                        art,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
                             }
-                        }
-                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                            Text(
-                                track.title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (track.artistName.isNotBlank()) {
+                            Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                 Text(
-                                    track.artistName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    track.title,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable { onArtistClick(track.artistName) },
                                 )
+                                if (track.artistName.isNotBlank()) {
+                                    Text(
+                                        track.artistName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.clickable { onArtistClick(track.artistName) },
+                                    )
+                                }
                             }
                         }
                         if (track.sourceId != "local") {
                             val downloaded = track.path != null
                             val row = downloadRowsByKey["${track.sourceId}:${track.serverId}"]
-                            DownloadStatusIcon(
-                                status = row?.download?.status,
-                                isDownloaded = downloaded,
-                                onDownload = if (!downloaded) {
-                                    {
-                                        enqueueWithFeedback(
-                                            listOf(track), scope, container.library, container.prefs,
-                                            context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                onCancel = if (row != null) {
-                                    { scope.launch { container.library.cancelDownload(row.download, row.track) } }
-                                } else {
-                                    null
-                                },
-                                onRetry = if (row != null) {
-                                    { scope.launch { container.library.retryDownload(row.download, row.track) } }
-                                } else {
-                                    null
-                                },
-                            )
+                            Box(
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DownloadStatusIcon(
+                                    status = row?.download?.status,
+                                    isDownloaded = downloaded,
+                                    onDownload = if (!downloaded) {
+                                        {
+                                            enqueueWithFeedback(
+                                                listOf(track), scope, container.library, container.prefs,
+                                                context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onCancel = if (row != null) {
+                                        { scope.launch { container.library.cancelDownload(row.download, row.track) } }
+                                    } else {
+                                        null
+                                    },
+                                    onRetry = if (row != null) {
+                                        { scope.launch { container.library.retryDownload(row.download, row.track) } }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            }
                         }
                         IconButton(
                             onClick = {
@@ -929,6 +977,7 @@ fun LikedSongsScreen(container: AppContainer, onArtistClick: (String) -> Unit = 
                                     liked = container.library.likedTracks()
                                 }
                             },
+                            modifier = Modifier.padding(end = 4.dp),
                         ) {
                             Icon(
                                 Icons.Filled.Favorite,
@@ -940,6 +989,7 @@ fun LikedSongsScreen(container: AppContainer, onArtistClick: (String) -> Unit = 
                     }
                 }
             }
+        }
         }
     }
 }
