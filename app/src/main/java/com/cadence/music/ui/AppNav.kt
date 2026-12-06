@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -25,13 +27,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.cadence.music.data.LibraryRepository
 import com.cadence.music.data.db.TrackEntity
@@ -66,9 +68,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +87,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
@@ -92,6 +100,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.AppContainer
 import com.cadence.music.CadenceApp
+import com.cadence.music.UpdateDownloadState
 import com.cadence.music.data.update.UpdateStatus
 
 @Composable
@@ -181,146 +190,90 @@ fun AppNav(
         }
     }
 
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            val hasNavBar = current in listOf("home", "library", "stats", "search", "settings")
-            Column(
-                modifier = if (!hasNavBar) Modifier.navigationBarsPadding() else Modifier,
-            ) {
-                val np by container.player.state.collectAsStateWithLifecycle()
-                val skinLayout = com.cadence.music.ui.theme.LocalSkin.current.layout
-                // Global download status; sits directly above the mini player
-                // whenever that is showing, and survives "nothing is playing".
-                DownloadChip(
-                    container = container,
-                    onOpenDownloads = {
-                        navController.navigate("downloads") {
-                            launchSingleTop = true
-                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                            restoreState = true
-                        }
-                    },
-                )
-                // Hidden on now-playing — the full screen already shows the track.
-                if (np.title.isNotEmpty() && current != "nowplaying") {
-                    MiniPlayer(
+    val windowWidthDp = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() }
+    val useRail = windowWidthDp >= 840.dp
+    val hasNavBar = current in listOf("home", "library", "stats", "search", "settings")
+    val showBottomNav = hasNavBar && !useRail
+    val showSideRail = hasNavBar && useRail
+    val skinLayout = com.cadence.music.ui.theme.LocalSkin.current.layout
+    val tabs = remember {
+        listOf(
+            NavDest("home", "Home", Icons.Outlined.Home, Icons.Filled.Home),
+            NavDest("library", "Library", Icons.Outlined.LibraryMusic, Icons.Filled.LibraryMusic),
+            NavDest("stats", "Stats", Icons.Outlined.Insights, Icons.Filled.Insights),
+            NavDest("search", "Search", Icons.Outlined.Search, Icons.Filled.Search),
+            NavDest("settings", "Settings", Icons.Outlined.Settings, Icons.Filled.Settings),
+        )
+    }
+
+    Row(Modifier.fillMaxSize()) {
+        if (showSideRail) {
+            AppNavigationRail(
+                current = current,
+                tabs = tabs,
+                layout = skinLayout,
+                onSelect = onTabSelect,
+            )
+        }
+        Scaffold(
+            modifier = Modifier.weight(1f),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                Column(
+                    modifier = if (!showBottomNav) Modifier.navigationBarsPadding() else Modifier,
+                ) {
+                    val np by container.player.state.collectAsStateWithLifecycle()
+                    // Global download status; sits directly above the mini player
+                    // whenever that is showing, and survives "nothing is playing".
+                    DownloadChip(
                         container = container,
-                        np = np,
-                        layout = skinLayout,
-                        onOpenNowPlaying = { navController.navigate("nowplaying") { launchSingleTop = true } },
+                        onOpenDownloads = {
+                            navController.navigate("downloads") {
+                                launchSingleTop = true
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                restoreState = true
+                            }
+                        },
                     )
-                }
-                if (hasNavBar) {
-                    val tabs = listOf(
-                        NavDest("home", "Home", Icons.Outlined.Home, Icons.Filled.Home),
-                        NavDest("library", "Library", Icons.Outlined.LibraryMusic, Icons.Filled.LibraryMusic),
-                        NavDest("stats", "Stats", Icons.Outlined.Insights, Icons.Filled.Insights),
-                        NavDest("search", "Search", Icons.Outlined.Search, Icons.Filled.Search),
-                        NavDest("settings", "Settings", Icons.Outlined.Settings, Icons.Filled.Settings),
-                    )
-                    when (skinLayout) {
-                        com.cadence.music.ui.theme.SkinLayout.TURNTABLE -> {
-                            FloatingPillNav(current, tabs, onSelect = onTabSelect)
-                        }
-                        com.cadence.music.ui.theme.SkinLayout.SPOTIFY -> {
-                            val itemColors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
-                                selectedTextColor = MaterialTheme.colorScheme.primary,
-                                indicatorColor = Color.Transparent,
-                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                tonalElevation = 0.dp,
+                    // Hidden on now-playing — the full screen already shows the track.
+                    if (np.title.isNotEmpty() && current != "nowplaying") {
+                        if (useRail) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                tabs.forEach { tab ->
-                                    NavigationBarItem(
-                                        selected = current == tab.route,
-                                        onClick = { onTabSelect(tab.route) },
-                                        icon = { Icon(if (current == tab.route) tab.filled else tab.outlined, null) },
-                                        label = {
-                                            Text(
-                                                tab.label,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                        colors = itemColors,
+                                Box(Modifier.widthIn(max = 840.dp)) {
+                                    MiniPlayer(
+                                        container = container,
+                                        np = np,
+                                        layout = skinLayout,
+                                        onOpenNowPlaying = { navController.navigate("nowplaying") { launchSingleTop = true } },
                                     )
                                 }
                             }
-                        }
-                        com.cadence.music.ui.theme.SkinLayout.APPLE -> {
-                            val itemColors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
-                                selectedTextColor = MaterialTheme.colorScheme.primary,
-                                indicatorColor = Color.Transparent,
-                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        } else {
+                            MiniPlayer(
+                                container = container,
+                                np = np,
+                                layout = skinLayout,
+                                onOpenNowPlaying = { navController.navigate("nowplaying") { launchSingleTop = true } },
                             )
-                            Column {
-                                HorizontalDivider(
-                                    thickness = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant,
-                                )
-                                NavigationBar(
-                                    containerColor = MaterialTheme.colorScheme.surface,
-                                    tonalElevation = 0.dp,
-                                ) {
-                                    tabs.forEach { tab ->
-                                        val label = if (tab.route == "home") "Listen Now" else tab.label
-                                        NavigationBarItem(
-                                            selected = current == tab.route,
-                                            onClick = { onTabSelect(tab.route) },
-                                            icon = { Icon(if (current == tab.route) tab.filled else tab.outlined, null) },
-                                            label = {
-                                                Text(
-                                                    label,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            },
-                                            colors = itemColors,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        com.cadence.music.ui.theme.SkinLayout.STANDARD -> {
-                            val itemColors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
-                                selectedTextColor = MaterialTheme.colorScheme.primary,
-                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
-                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                tonalElevation = 0.dp,
-                            ) {
-                                tabs.forEach { tab ->
-                                    NavigationBarItem(
-                                        selected = current == tab.route,
-                                        onClick = { onTabSelect(tab.route) },
-                                        icon = { Icon(if (current == tab.route) tab.filled else tab.outlined, null) },
-                                        label = { Text(tab.label) },
-                                        colors = itemColors,
-                                    )
-                                }
-                            }
                         }
                     }
+                    if (showBottomNav) {
+                        AppBottomNav(
+                            current = current,
+                            tabs = tabs,
+                            layout = skinLayout,
+                            onSelect = onTabSelect,
+                        )
+                    }
                 }
-            }
-        }
-    ) { padding ->
-        CompositionLocalProvider(LocalDownloadFeedback provides downloadFeedback) {
-            NavHost(
+            },
+        ) { padding ->
+            CompositionLocalProvider(LocalDownloadFeedback provides downloadFeedback) {
+                NavHost(
                 navController = navController,
                 startDestination = "home",
                 modifier = Modifier
@@ -452,6 +405,7 @@ fun AppNav(
                     )
                 }
             }
+        }
         }
     }
 
@@ -698,6 +652,125 @@ private data class NavDest(
     val filled: androidx.compose.ui.graphics.vector.ImageVector,
 )
 
+private fun NavDest.labelFor(layout: com.cadence.music.ui.theme.SkinLayout): String =
+    if (layout == com.cadence.music.ui.theme.SkinLayout.APPLE && route == "home") "Listen Now" else label
+
+@Composable
+private fun AppBottomNav(
+    current: String?,
+    tabs: List<NavDest>,
+    layout: com.cadence.music.ui.theme.SkinLayout,
+    onSelect: (String) -> Unit,
+) {
+    if (layout == com.cadence.music.ui.theme.SkinLayout.TURNTABLE) {
+        FloatingPillNav(current, tabs, onSelect = onSelect)
+        return
+    }
+    val indicatorColor = if (layout == com.cadence.music.ui.theme.SkinLayout.STANDARD) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+    } else {
+        Color.Transparent
+    }
+    val containerColor = if (layout == com.cadence.music.ui.theme.SkinLayout.APPLE) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        MaterialTheme.colorScheme.background
+    }
+    val itemColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = MaterialTheme.colorScheme.primary,
+        selectedTextColor = MaterialTheme.colorScheme.primary,
+        indicatorColor = indicatorColor,
+        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Column {
+        if (layout == com.cadence.music.ui.theme.SkinLayout.APPLE) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+        }
+        NavigationBar(
+            containerColor = containerColor,
+            tonalElevation = 0.dp,
+        ) {
+            tabs.forEach { tab ->
+                val selected = current == tab.route
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { onSelect(tab.route) },
+                    icon = { Icon(if (selected) tab.filled else tab.outlined, null) },
+                    label = {
+                        Text(
+                            tab.labelFor(layout),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    colors = itemColors,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppNavigationRail(
+    current: String?,
+    tabs: List<NavDest>,
+    layout: com.cadence.music.ui.theme.SkinLayout,
+    onSelect: (String) -> Unit,
+) {
+    val indicatorColor = when (layout) {
+        com.cadence.music.ui.theme.SkinLayout.SPOTIFY,
+        com.cadence.music.ui.theme.SkinLayout.APPLE -> Color.Transparent
+        com.cadence.music.ui.theme.SkinLayout.TURNTABLE -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        com.cadence.music.ui.theme.SkinLayout.STANDARD -> MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+    }
+    val containerColor = when (layout) {
+        com.cadence.music.ui.theme.SkinLayout.APPLE -> MaterialTheme.colorScheme.surface
+        com.cadence.music.ui.theme.SkinLayout.TURNTABLE -> MaterialTheme.colorScheme.surfaceContainerHigh
+        com.cadence.music.ui.theme.SkinLayout.SPOTIFY,
+        com.cadence.music.ui.theme.SkinLayout.STANDARD -> MaterialTheme.colorScheme.background
+    }
+    val itemColors = NavigationRailItemDefaults.colors(
+        selectedIconColor = MaterialTheme.colorScheme.primary,
+        selectedTextColor = MaterialTheme.colorScheme.primary,
+        indicatorColor = indicatorColor,
+        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Row(Modifier.fillMaxHeight()) {
+        NavigationRail(containerColor = containerColor) {
+            Spacer(Modifier.height(8.dp))
+            tabs.forEach { tab ->
+                val selected = current == tab.route
+                NavigationRailItem(
+                    selected = selected,
+                    onClick = { onSelect(tab.route) },
+                    icon = { Icon(if (selected) tab.filled else tab.outlined, null) },
+                    label = {
+                        Text(
+                            tab.labelFor(layout),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    colors = itemColors,
+                )
+            }
+        }
+        VerticalDivider(
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(
+                alpha = if (layout == com.cadence.music.ui.theme.SkinLayout.APPLE) 1f else 0.45f,
+            ),
+        )
+    }
+}
+
 /**
  * TURNTABLE skin navigation: an icons-only pill floating above the bottom
  * edge instead of the standard Material bar. Same routes, same state-restore
@@ -757,17 +830,25 @@ private fun FloatingPillNav(
 
 /**
  * Launch update popup: when the startup check finds a newer release, offer the
- * changelog plus download/install. Once per tag — every close path (Later,
- * outside tap, Download) marks the tag seen.
+ * changelog plus download/install. Closing via Later, outside tap, or Install
+ * marks the tag seen; tapping Download keeps the popup open to surface progress,
+ * errors, or the ready-to-install action.
  */
 @Composable
 private fun UpdatePopup(container: AppContainer) {
     val context = LocalContext.current
     val status by container.updateStatus.collectAsStateWithLifecycle()
+    val downloadState by container.updateDownloadState.collectAsStateWithLifecycle()
     var dismissed by remember { mutableStateOf(false) }
+    var startError by remember { mutableStateOf<String?>(null) }
     val avail = status as? UpdateStatus.Available ?: return
     if (dismissed || avail.tag == container.prefs.seenUpdateTag) return
-    val install = remember(avail.tag) { container.installIntent(avail.tag) }
+    val install = remember(avail.tag, downloadState) { container.installIntent(avail.tag) }
+    val isDownloading = downloadState is UpdateDownloadState.Downloading
+    val downloadError = (downloadState as? UpdateDownloadState.Failed)
+        ?.takeIf { it.tag == avail.tag }
+        ?.message
+        ?: startError
 
     fun close() {
         dismissed = true
@@ -781,25 +862,65 @@ private fun UpdatePopup(container: AppContainer) {
             Column(
                 Modifier
                     .heightIn(max = 320.dp)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     avail.changelog?.replace("**", "")?.takeIf { it.isNotBlank() }
                         ?: "No changelog in this release."
                 )
+                if (isDownloading) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Downloading update…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (downloadError != null) {
+                    Text(
+                        downloadError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = {
             if (install != null) {
-                TextButton(onClick = {
-                    runCatching { context.startActivity(install) }
-                    close()
-                }) { Text("Install") }
+                TextButton(
+                    enabled = !isDownloading,
+                    onClick = {
+                        runCatching { context.startActivity(install) }
+                            .onSuccess { close() }
+                            .onFailure { e ->
+                                startError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't open installer"
+                            }
+                    },
+                ) { Text("Install") }
             } else {
-                TextButton(onClick = {
-                    container.downloadUpdate(avail.tag, avail.assetUrl)
-                    close()
-                }) { Text("Download") }
+                TextButton(
+                    enabled = !isDownloading,
+                    onClick = {
+                        startError = null
+                        runCatching { container.downloadUpdate(avail.tag, avail.assetUrl) }
+                            .onFailure { e ->
+                                startError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't start download"
+                            }
+                    },
+                ) {
+                    Text(
+                        when {
+                            isDownloading -> "Downloading…"
+                            downloadError != null -> "Retry"
+                            else -> "Download"
+                        }
+                    )
+                }
             }
         },
         dismissButton = {
