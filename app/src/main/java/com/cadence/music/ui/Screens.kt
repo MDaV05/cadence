@@ -81,8 +81,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.ui.semantics.Role
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.AppContainer
+import com.cadence.music.UpdateDownloadState
 import com.cadence.music.data.SyncState
 import com.cadence.music.data.db.CustomThemeEntity
 import com.cadence.music.data.downloads.DownloadStatus
@@ -93,6 +96,7 @@ import com.cadence.music.data.prefs.LibraryMode
 import com.cadence.music.data.prefs.Prefs
 import com.cadence.music.data.prefs.ServerEntry
 import com.cadence.music.data.prefs.ServerType
+import com.cadence.music.data.prefs.canUseFallbackUrl
 import com.cadence.music.data.prefs.sanitizeServerUrl
 import com.cadence.music.data.source.EmbySource
 import com.cadence.music.data.source.JellyfinSource
@@ -136,13 +140,15 @@ internal fun SectionHeader(text: String) {
 private fun SettingRow(
     title: String,
     subtitle: String? = null,
+    subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
     trailing: @Composable () -> Unit = {},
     onClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .let { if (onClick != null) it.clickable(enabled = enabled, onClick = onClick) else it }
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -153,7 +159,7 @@ private fun SettingRow(
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = subtitleColor,
                 )
             }
         }
@@ -793,7 +799,13 @@ private fun ServerTab(container: AppContainer) {
                 "${e.type.name.lowercase().replaceFirstChar { it.uppercase() }} • ${e.url}"
             }
             val statusText = if (failed) "Sync failed" else if (e.active) "Active" else "Disabled"
-            val subtitleText = if (!e.secondaryUrl.isNullOrBlank()) "$statusText • Alt: ${e.secondaryUrl}" else statusText
+            val subtitleText = buildString {
+                append(statusText)
+                if (!e.secondaryUrl.isNullOrBlank()) {
+                    append(" • Alt: ${e.secondaryUrl}")
+                    if (e.allowInsecureHttpFallback) append(" (HTTP fallback)")
+                }
+            }
             SettingRow(
                 title = serverTitle,
                 subtitle = subtitleText,
@@ -963,7 +975,62 @@ private fun ServerTypePicker(onPick: (ServerType) -> Unit, onDismiss: () -> Unit
     )
 }
 
+private const val BALE_DEFAULT_URL = "https://tapi.bale.ai"
+
 private fun newServerId(): String = java.util.UUID.randomUUID().toString().take(8)
+
+private fun shouldShowHttpFallbackToggle(primaryUrl: String, secondaryUrl: String): Boolean {
+    val trimmedSec = secondaryUrl.trim()
+    if (trimmedSec.isEmpty() || "https://".startsWith(trimmedSec, ignoreCase = true)) return false
+    val primary = sanitizeServerUrl(primaryUrl) ?: return false
+    val secondary = sanitizeServerUrl(trimmedSec) ?: return false
+    return primary.startsWith("https://", ignoreCase = true) &&
+        secondary.startsWith("http://", ignoreCase = true)
+}
+
+private fun isHttpsWebUrl(raw: String?): Boolean {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val parsed = runCatching { java.net.URL(trimmed) }.getOrNull() ?: return false
+    return parsed.protocol.equals("https", ignoreCase = true) && parsed.host.isNotBlank()
+}
+
+@Composable
+private fun InsecureHttpFallbackSection(
+    visible: Boolean,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    if (!visible) return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(
+                role = Role.Switch,
+                onClick = { onCheckedChange(!checked) },
+            )
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                "Allow HTTP fallback",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                "Allows falling back to your HTTP secondary URL when HTTPS fails. Credentials can be exposed if the HTTPS primary fails on untrusted Wi-Fi.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+        )
+    }
+}
 
 @Composable
 private fun AddServerSheet(
@@ -982,11 +1049,23 @@ private fun AddServerSheet(
             )
         }.getOrNull() ?: "cadence"
     }
-    var url by remember { mutableStateOf(existing?.url ?: if (type == ServerType.BALE) "https://tapi.bale.ai" else "") }
-    var user by remember { mutableStateOf(existing?.user ?: "") }
+    var url by remember {
+        mutableStateOf(
+            existing?.url?.ifBlank { if (type == ServerType.BALE) BALE_DEFAULT_URL else "" }
+                ?: if (type == ServerType.BALE) BALE_DEFAULT_URL else ""
+        )
+    }
+    var user by remember {
+        mutableStateOf(
+            existing?.user?.takeUnless { type == ServerType.BALE && it.equals("Bale Channel", ignoreCase = true) }
+                ?: ""
+        )
+    }
     var pass by remember { mutableStateOf(existing?.password ?: existing?.token ?: "") }
     var customName by remember { mutableStateOf(existing?.customName ?: "") }
     var secondaryUrl by remember { mutableStateOf(existing?.secondaryUrl ?: "") }
+    var allowInsecureHttpFallback by remember { mutableStateOf(existing?.allowInsecureHttpFallback ?: false) }
+    val showHttpFallbackToggle = shouldShowHttpFallbackToggle(url, secondaryUrl)
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     // Plex PIN flow state: 0 = connect button, 1 = waiting for approval, 2 = pick server.
@@ -1057,13 +1136,18 @@ private fun AddServerSheet(
     suspend fun saveTyped() {
         // Scheme-less URLs ("192.168.1.106:4533") would fail silently on Android 9+;
         // non-http schemes (file://, content://) must never reach prefs or the player.
-        val sanitizedUrl = sanitizeServerUrl(url)
+        val rawUrl = if (type == ServerType.BALE && url.isBlank()) BALE_DEFAULT_URL else url
+        val sanitizedUrl = sanitizeServerUrl(rawUrl)
         val sanitizedSecondary = secondaryUrl.trim().ifBlank { null }
             ?.let { sanitizeServerUrl(it) }
         if (sanitizedUrl == null || (secondaryUrl.isNotBlank() && sanitizedSecondary == null)) {
             error = "Couldn't connect — check URL and credentials."
             return
         }
+        val allowHttpFallback = type != ServerType.TELEGRAM &&
+            type != ServerType.BALE &&
+            shouldShowHttpFallbackToggle(sanitizedUrl, sanitizedSecondary ?: "") &&
+            allowInsecureHttpFallback
         val candidate = ServerEntry(
             id = existing?.id ?: newServerId(), type = type,
             url = sanitizedUrl, user = user.trim(),
@@ -1072,6 +1156,7 @@ private fun AddServerSheet(
             userId = existing?.userId,
             customName = customName.trim().ifBlank { null },
             secondaryUrl = sanitizedSecondary,
+            allowInsecureHttpFallback = allowHttpFallback,
         )
         when (type) {
             ServerType.SUBSONIC -> {
@@ -1082,12 +1167,15 @@ private fun AddServerSheet(
                 if (pass.isBlank() && existing?.token != null && container.library.pingEntry(candidate)) {
                     saveAndSync(candidate)
                 } else {
+                    val fallbackSecondary = candidate.secondaryUrl?.takeIf {
+                        canUseFallbackUrl(candidate.url, it, candidate.allowInsecureHttpFallback)
+                    }
                     val authed = if (type == ServerType.JELLYFIN) {
                         JellyfinSource(candidate, deviceId).authenticate()
-                            ?: candidate.secondaryUrl?.let { JellyfinSource(candidate.copy(url = it), deviceId).authenticate() }
+                            ?: fallbackSecondary?.let { JellyfinSource(candidate.copy(url = it), deviceId).authenticate() }
                     } else {
                         EmbySource(candidate, deviceId).authenticate()
-                            ?: candidate.secondaryUrl?.let { EmbySource(candidate.copy(url = it), deviceId).authenticate() }
+                            ?: fallbackSecondary?.let { EmbySource(candidate.copy(url = it), deviceId).authenticate() }
                     }
                     if (authed != null) {
                         saveAndSync(candidate.copy(token = authed.first, userId = authed.second, password = null))
@@ -1105,10 +1193,8 @@ private fun AddServerSheet(
                     return
                 }
                 val baleCandidate = candidate.copy(
-                    url = if (url.isNotBlank()) url else "https://tapi.bale.ai",
                     token = token,
                     password = null,
-                    user = user.trim().ifBlank { "Bale Channel" },
                 )
                 if (container.library.pingEntry(baleCandidate)) {
                     saveAndSync(baleCandidate)
@@ -1199,6 +1285,11 @@ private fun AddServerSheet(
                                 label = { Text("Secondary URL (Optional, e.g. LAN IP)") },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
+                            )
+                            InsecureHttpFallbackSection(
+                                visible = showHttpFallbackToggle,
+                                checked = allowInsecureHttpFallback,
+                                onCheckedChange = { allowInsecureHttpFallback = it },
                             )
                         }
                     }
@@ -1756,6 +1847,20 @@ private fun AddServerSheet(
                     }
                 } else if (type == ServerType.BALE) {
                     Text("Sync and stream audio directly from Bale (bale.ai) channels using a Bot Token.", style = MaterialTheme.typography.bodyMedium)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "How Bale sync works:\n" +
+                                "• Bale's Bot API (getUpdates) only returns recent updates — historical channel messages are not available.\n" +
+                                "• Synced Bale tracks stay in Cadence until this source is removed or cleared.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
                     OutlinedTextField(
                         value = customName,
                         onValueChange = { customName = it },
@@ -1774,16 +1879,16 @@ private fun AddServerSheet(
                     OutlinedTextField(
                         value = user,
                         onValueChange = { user = it },
-                        label = { Text("Channel / Chat ID (e.g. @channel or chat_id)") },
-                        placeholder = { Text("Channel or chat with audio") },
+                        label = { Text("Channel / Chat ID (Optional, e.g. @channel or chat_id)") },
+                        placeholder = { Text("Leave blank for all bot updates") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
-                        label = { Text("API URL (Optional, default: https://tapi.bale.ai)") },
-                        placeholder = { Text("https://tapi.bale.ai") },
+                        label = { Text("API URL (Optional, default: $BALE_DEFAULT_URL)") },
+                        placeholder = { Text(BALE_DEFAULT_URL) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
@@ -1802,6 +1907,11 @@ private fun AddServerSheet(
                         label = { Text("Secondary URL (Optional, e.g. LAN IP)") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                    )
+                    InsecureHttpFallbackSection(
+                        visible = showHttpFallbackToggle,
+                        checked = allowInsecureHttpFallback,
+                        onCheckedChange = { allowInsecureHttpFallback = it },
                     )
                     OutlinedTextField(user, { user = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(
@@ -1905,6 +2015,7 @@ private fun AddServerSheet(
                             token = plexToken ?: existing?.token,
                             customName = customName.trim().ifBlank { null },
                             secondaryUrl = sanitizedSecondary,
+                            allowInsecureHttpFallback = shouldShowHttpFallbackToggle(sanitizedUrl, sanitizedSecondary ?: "") && allowInsecureHttpFallback,
                         )
                         busy = true; error = ""
                         scope.launch {
@@ -1959,8 +2070,8 @@ private suspend fun plexPollToken(pinId: Long, deviceId: String): String? =
             plexClientHeaders(deviceId).forEach { (k, v) -> conn.setRequestProperty(k, v) }
             try {
                 if (conn.responseCode !in 200..299) return@runCatching null
-                org.json.JSONObject(conn.inputStream.bufferedReader().readText())
-                    .optString("authToken", null)?.ifBlank { null }
+                val obj = org.json.JSONObject(conn.inputStream.bufferedReader().readText())
+                if (obj.isNull("authToken")) null else obj.optString("authToken", "").ifBlank { null }
             } finally {
                 conn.disconnect()
             }
@@ -2074,8 +2185,7 @@ private fun StorageTab(container: AppContainer, onOpenDownloads: () -> Unit) {
                     StorageRow("Downloads", com.cadence.music.data.storage.StorageHelper.formatStorageSize(breakdown.downloadsBytes), onAction = onOpenDownloads, actionLabel = "View")
                     StorageRow("Stream cache", com.cadence.music.data.storage.StorageHelper.formatStorageSize(breakdown.streamCacheBytes), onAction = {
                         scope.launch(Dispatchers.IO) {
-                            val freed = com.cadence.music.data.storage.StorageHelper.clearDirectory(java.io.File(context.cacheDir, "stream_cache")) +
-                                com.cadence.music.data.storage.StorageHelper.clearDirectory(java.io.File(context.filesDir, "stream_cache"))
+                            val freed = com.cadence.music.playback.StreamCache.clearCache(context)
                             cleanNotice = "Freed ${com.cadence.music.data.storage.StorageHelper.formatStorageSize(freed)}"
                             refreshTrigger++
                         }
@@ -2103,7 +2213,7 @@ private fun StorageTab(container: AppContainer, onOpenDownloads: () -> Unit) {
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
                                     val cutoff = System.currentTimeMillis() - (30L * 24 * 3600 * 1000)
-                                    val freed = com.cadence.music.data.storage.StorageHelper.cleanCacheOlderThan(java.io.File(context.cacheDir, "stream_cache"), cutoff) +
+                                    val freed = com.cadence.music.data.storage.StorageHelper.cleanCacheOlderThan(java.io.File(context.filesDir, "stream_cache"), cutoff) +
                                         com.cadence.music.data.storage.StorageHelper.cleanCacheOlderThan(java.io.File(context.cacheDir, "tdlib_files"), cutoff)
                                     cleanNotice = "Cleaned ${com.cadence.music.data.storage.StorageHelper.formatStorageSize(freed)} (>30 days old)"
                                     refreshTrigger++
@@ -2405,8 +2515,9 @@ private fun AboutTab(container: AppContainer) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val update by container.updateStatus.collectAsStateWithLifecycle(initialValue = Idle)
+    val downloadState by container.updateDownloadState.collectAsStateWithLifecycle()
     var lastTapAvailable by remember { mutableStateOf<Available?>(null) }
-    var enqueuedTag by remember { mutableStateOf<String?>(null) }
+    var startError by remember { mutableStateOf<String?>(null) }
     var autoCheck by remember { mutableStateOf(container.prefs.updateAutoCheck) }
     var diag by remember { mutableStateOf("…") }
     LaunchedEffect(Unit) {
@@ -2426,16 +2537,29 @@ private fun AboutTab(container: AppContainer) {
         }.getOrDefault("Unavailable")
     }
 
-    fun statusText(): String = when (val u = update) {
-        Idle -> "Never checked"
-        Checking -> "Checking…"
-        is UpToDate -> "Up to date"
-        is Available -> "${u.tag} available — tap to download"
-        is Failed -> "Couldn't check for updates"
-    }
-
     val avail = (update as? Available) ?: lastTapAvailable
-    val pendingInstall = avail?.takeIf { container.installIntent(it.tag) != null }
+    val pendingInstall = remember(avail?.tag, downloadState) {
+        avail?.takeIf { container.installIntent(it.tag) != null }
+    }
+    val downloadingTag = (downloadState as? UpdateDownloadState.Downloading)?.tag
+    val isDownloading = downloadingTag != null
+    val downloadError = (downloadState as? UpdateDownloadState.Failed)
+        ?.takeIf { avail == null || it.tag == avail.tag }
+        ?.message
+        ?: startError
+
+    fun statusText(): String = when {
+        downloadingTag != null -> "Downloading $downloadingTag…"
+        downloadError != null -> "$downloadError — tap to retry"
+        pendingInstall != null && update is Available -> "${pendingInstall.tag} ready to install"
+        else -> when (val u = update) {
+            Idle -> "Never checked"
+            Checking -> "Checking…"
+            is UpToDate -> "Up to date"
+            is Available -> "${u.tag} available — tap to download"
+            is Failed -> "Couldn't check for updates"
+        }
+    }
 
     LazyColumn(Modifier.fillMaxSize()) {
         item { SectionHeader("App") }
@@ -2450,25 +2574,43 @@ private fun AboutTab(container: AppContainer) {
                 SettingRow(
                     title = "Check for updates",
                     subtitle = statusText(),
+                    subtitleColor = if (!isDownloading && downloadError != null) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    enabled = update !is Checking && !isDownloading,
                     trailing = {
-                        if (update is Checking) CircularProgressIndicator(Modifier.size(24.dp))
-                        else TextButton(onClick = { enqueuedTag = null; scope.launch { container.refreshUpdateStatus() } }) {
-                            Text("Check now")
+                        if (update is Checking || isDownloading) {
+                            CircularProgressIndicator(Modifier.size(24.dp))
+                        } else {
+                            TextButton(
+                                onClick = {
+                                    startError = null
+                                    scope.launch { container.refreshUpdateStatus() }
+                                },
+                            ) {
+                                Text("Check now")
+                            }
                         }
                     },
                     onClick = {
                         val u = update
                         if (u is Available) {
                             lastTapAvailable = u
-                            if (enqueuedTag != u.tag) {
-                                enqueuedTag = u.tag
-                                runCatching { container.downloadUpdate(u.tag, u.assetUrl) }.onFailure {
-                                    enqueuedTag = null
-                                    Toast.makeText(context, "Couldn't start download", Toast.LENGTH_SHORT).show()
+                            if (pendingInstall != null && pendingInstall.tag == u.tag) {
+                                container.installIntent(pendingInstall.tag)?.let {
+                                    runCatching { context.startActivity(it) }
                                 }
+                            } else {
+                                startError = null
+                                runCatching { container.downloadUpdate(u.tag, u.assetUrl) }
+                                    .onFailure { e ->
+                                        startError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't start download"
+                                    }
                             }
                         } else {
-                            enqueuedTag = null
+                            startError = null
                             scope.launch { container.refreshUpdateStatus() }
                         }
                     },
@@ -2480,7 +2622,9 @@ private fun AboutTab(container: AppContainer) {
                         title = "Install ${pendingInstall.tag}",
                         subtitle = "Download finished — tap to install",
                         onClick = {
-                            container.installIntent(pendingInstall.tag)?.let { context.startActivity(it) }
+                            container.installIntent(pendingInstall.tag)?.let {
+                                runCatching { context.startActivity(it) }
+                            }
                         },
                     )
                 }
@@ -2504,13 +2648,16 @@ private fun AboutTab(container: AppContainer) {
                 )
             }
         }
-        val notesUrl = (update as? Available)?.notesUrl
+        val notesUrl = (update as? Available)?.notesUrl?.trim()?.takeIf(::isHttpsWebUrl)
         if (notesUrl != null) {
             item {
                 SettingRow(
                     title = "Release notes",
                     onClick = {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(notesUrl)))
+                        val uri = notesUrl.toUri()
+                        if (uri.scheme.equals("https", ignoreCase = true)) {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                        }
                     },
                 )
             }
@@ -2577,17 +2724,6 @@ private fun AboutTab(container: AppContainer) {
             )
         }
         item { Spacer(Modifier.height(32.dp)) }
-    }
-}
-
-@Composable
-private fun produceCacheUsage(): androidx.compose.runtime.State<Long?> {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    return androidx.compose.runtime.produceState<Long?>(null) {
-        value = withContext(Dispatchers.IO) {
-            File(context.filesDir, "stream_cache").walkBottomUp()
-                .filter { it.isFile }.sumOf { it.length() }
-        }
     }
 }
 
