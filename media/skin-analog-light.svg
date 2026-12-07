@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="136" height="98" viewBox="0 0 136 98" role="img" aria-label="Analog theme: Fraunces · Vinyl">
+  <rect x="0.5" y="0.5" width="135" height="97" rx="10" fill="#F5EFE5" stroke="#DCD9E8" stroke-width="1"/>
+  <rect x="13" y="14" width="22" height="22" rx="2" fill="#A8431C"/>
+  <rect x="43" y="18" width="56" height="5" rx="0" fill="#14131B" fill-opacity="0.82"/>
+  <rect x="43" y="28" width="38" height="4" rx="0" fill="#524F63" fill-opacity="0.55"/>
+  <rect x="13" y="45" width="110" height="3" rx="0" fill="#14131B" fill-opacity="0.14"/>
+  <rect x="13" y="45" width="66" height="3" rx="0" fill="#A8431C"/>
+  <text x="13" y="69" font-size="13.5" font-weight="700" fill="#14131B" style='font-family: Georgia, "Times New Roman", serif;'>Analog</text>
+  <text x="13" y="85" font-size="10.5" font-weight="500" fill="#524F63" style='font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;'>Fraunces · Vinyl</text>
+</svg>

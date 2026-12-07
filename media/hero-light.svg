@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="220" viewBox="0 0 880 220" role="img" aria-label="Cadence — Freedom of sources for your music library">
+  <defs>
+    <radialGradient id="ambientGlow" cx="84%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#6B4EE8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#6B4EE8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E2530"/>
+      <stop offset="100%" stop-color="#101418"/>
+    </linearGradient>
+    <linearGradient id="waveGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7D63F0"/>
+      <stop offset="100%" stop-color="#4C31C2"/>
+    </linearGradient>
+    <style>
+      .wordmark { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-weight: 700; font-size: 44px; letter-spacing: -1.1px; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-weight: 400; font-size: 16.5px; }
+      .meta { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-weight: 500; font-size: 13px; letter-spacing: 0.1px; }
+      .bar { transform-box: fill-box; transform-origin: center; }
+      .bar-0 { animation: eq-0 1.35s cubic-bezier(0.45, 0, 0.55, 1) -0.00s infinite alternate; }
+@keyframes eq-0 { 0% { transform: scaleY(0.55); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-1 { animation: eq-1 1.57s cubic-bezier(0.45, 0, 0.55, 1) -0.14s infinite alternate; }
+@keyframes eq-1 { 0% { transform: scaleY(0.92); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-2 { animation: eq-2 1.79s cubic-bezier(0.45, 0, 0.55, 1) -0.28s infinite alternate; }
+@keyframes eq-2 { 0% { transform: scaleY(0.62); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-3 { animation: eq-3 2.01s cubic-bezier(0.45, 0, 0.55, 1) -0.42s infinite alternate; }
+@keyframes eq-3 { 0% { transform: scaleY(1.00); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-4 { animation: eq-4 1.35s cubic-bezier(0.45, 0, 0.55, 1) -0.56s infinite alternate; }
+@keyframes eq-4 { 0% { transform: scaleY(0.70); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-5 { animation: eq-5 1.57s cubic-bezier(0.45, 0, 0.55, 1) -0.70s infinite alternate; }
+@keyframes eq-5 { 0% { transform: scaleY(0.95); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-6 { animation: eq-6 1.79s cubic-bezier(0.45, 0, 0.55, 1) -0.84s infinite alternate; }
+@keyframes eq-6 { 0% { transform: scaleY(0.58); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-7 { animation: eq-7 2.01s cubic-bezier(0.45, 0, 0.55, 1) -0.98s infinite alternate; }
+@keyframes eq-7 { 0% { transform: scaleY(0.96); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-8 { animation: eq-8 1.35s cubic-bezier(0.45, 0, 0.55, 1) -1.12s infinite alternate; }
+@keyframes eq-8 { 0% { transform: scaleY(0.64); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-9 { animation: eq-9 1.57s cubic-bezier(0.45, 0, 0.55, 1) -1.26s infinite alternate; }
+@keyframes eq-9 { 0% { transform: scaleY(0.90); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-10 { animation: eq-10 1.79s cubic-bezier(0.45, 0, 0.55, 1) -1.40s infinite alternate; }
+@keyframes eq-10 { 0% { transform: scaleY(0.60); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-11 { animation: eq-11 2.01s cubic-bezier(0.45, 0, 0.55, 1) -1.54s infinite alternate; }
+@keyframes eq-11 { 0% { transform: scaleY(0.85); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }.bar-12 { animation: eq-12 1.35s cubic-bezier(0.45, 0, 0.55, 1) -1.68s infinite alternate; }
+@keyframes eq-12 { 0% { transform: scaleY(0.52); opacity: 0.78; } 100% { transform: scaleY(1); opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) {
+        .bar { animation: none !important; }
+      }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="219" rx="16" fill="#FAFAFC" stroke="#E2DFEE" stroke-width="1"/>
+  <rect x="1" y="1" width="878" height="218" rx="15.5" fill="url(#ambientGlow)"/>
+
+  <g transform="translate(46, 70)">
+    <rect x="0" y="0" width="80" height="80" rx="18" fill="url(#iconBg)" stroke="#D6D3E4" stroke-width="1"/>
+    <g transform="translate(-20, -20) scale(1.1111)">
+      <path fill="#E8EDF2" d="M54,30a6,6 0 0,1 6,6v22.3a10,10 0 1,1 -4,-8V36h-8v-6h6z"/>
+    </g>
+  </g>
+
+  <text x="148" y="99" class="wordmark" fill="#12111A">Cadence</text>
+  <text x="148" y="131" class="subtitle" fill="#3F3B59">Freedom of sources for your music library.</text>
+  <text x="148" y="164" class="meta" fill="#5C5875">Native Android · Jetpack Compose · Media3 · GPL-3.0</text>
+
+  <g>
+    <rect class="bar bar-0" x="636" y="96.0" width="7" height="28" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-1" x="651" y="84.0" width="7" height="52" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-2" x="666" y="68.0" width="7" height="84" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-3" x="681" y="88.0" width="7" height="44" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-4" x="696" y="61.0" width="7" height="98" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-5" x="711" y="77.0" width="7" height="66" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-6" x="726" y="53.0" width="7" height="114" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-7" x="741" y="74.0" width="7" height="72" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-8" x="756" y="64.0" width="7" height="92" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-9" x="771" y="86.0" width="7" height="48" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-10" x="786" y="72.0" width="7" height="76" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-11" x="801" y="89.0" width="7" height="42" rx="3.5" fill="url(#waveGrad)"/><rect class="bar bar-12" x="816" y="97.0" width="7" height="26" rx="3.5" fill="url(#waveGrad)"/>
+  </g>
+</svg>
