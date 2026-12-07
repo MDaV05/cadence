@@ -296,8 +296,8 @@ class AppContainer(app: Application) {
         } else {
             @Suppress("DEPRECATION") pm.getPackageInfo(appContext.packageName, 0)
         }
-        info.versionName ?: "0.19.0-beta.1"
-    }.getOrDefault("0.19.0-beta.1")
+        info.versionName ?: "0.19.0"
+    }.getOrDefault("0.19.0")
 
     /** Runs one check; every failure path lands on Failed, never throws. */
     suspend fun refreshUpdateStatus() {

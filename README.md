@@ -2,7 +2,7 @@
 
 A light, fast, native Android music player for your own library — freedom of sources for your music library.
 
-[![GitHub release](https://img.shields.io/github/v/release/MDaV05/cadence)](https://github.com/MDaV05/cadence/releases) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![GitHub release](https://img.shields.io/github/v/release/MDaV05/cadence)](https://github.com/MDaV05/cadence/releases) [![Get it on Obtainium](https://img.shields.io/badge/Get_it_on-Obtainium-3A7AFE?logo=android&logoColor=white)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/MDaV05/cadence) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 ## Features
 
@@ -22,7 +22,7 @@ A light, fast, native Android music player for your own library — freedom of s
 
 ## Quick Start
 
-1. Grab the latest `cadence-<version>-release.apk` (and optional `.sha256` checksum) from the [releases page](https://github.com/MDaV05/cadence/releases) and install it.
+1. Install via **[Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/MDaV05/cadence)** (or add `https://github.com/MDaV05/cadence` directly in Obtainium; optional APK filter `cadence-.*-release\.apk`), or grab the latest `cadence-<version>-release.apk` (and optional `.sha256` checksum) from the [releases page](https://github.com/MDaV05/cadence/releases).
 2. Open the app:
    - **Local music** — grant audio access in Library and you're done.
    - **Server music** — Settings → Server → `+ Add server` → choose Subsonic, Jellyfin, Emby, Plex, Telegram, or Bale → `Save & sync` (or `Save & test` / Plex link).

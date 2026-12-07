@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.19.0
 
+- **"Nocturne" theme**: warm brass accent on aged paper (light) and
+  charred walnut (dark), Fraunces serif display type, pill-shaped
+  controls. The first brass-on-black look in the built-in set.
 - **Build, Release & Flavors**:
-  - Scoped `google-services` and `firebase-crashlytics` plugins and dependencies to `github` builds so `fdroid` builds stay pure FOSS, dropped Firebase Analytics, included `github` in aggregate `lint` and `test` tasks, and updated the local fallback `versionName` to `0.19.0-beta.1` (`app/build.gradle.kts`, `CadenceApp`).
-  - Added `.sha256` checksum generation and upload alongside release APKs in `.github/workflows/release.yml`.
+  - Scoped `google-services` and `firebase-crashlytics` plugins and dependencies to `github` builds so `fdroid` builds stay pure FOSS, dropped Firebase Analytics, included `github` in aggregate `lint` and `test` tasks, and updated the local fallback `versionName` to `0.19.0` (`app/build.gradle.kts`, `CadenceApp`).
+  - Added `.sha256` checksum generation and upload alongside release APKs in `.github/workflows/release.yml`, and added 1-tap Obtainium support in `README.md`.
 - **Security & Network Hardening**:
   - Hardened the `github` self-updater with app-private APK staging (`filesDir/updates`), signing certificate and package verification, trusted GitHub HTTPS redirect checks, SemVer-aware tag comparison, and reactive `UpdateDownloadState` progress and failure reporting (`UpdateChecker`, `CadenceApp`, `AppNav`, `AboutTab`).
   - Blocked automatic `https://` to `http://` secondary URL failover unless explicitly opted in via the `Allow HTTP fallback` toggle (`ServerUrls`, `Prefs`, `AddServerSheet`).
@@ -21,12 +24,6 @@
   - Fixed WCAG `onPrimary` and light-mode skin accents, dark-mode `outline` / `outlineVariant` contrast, `Fraunces` optical size, system bar polarity preservation on `NowPlayingScreen`, scrimmed album art backdrop, `SeekBar` / pager / `mediaId` keys, and Apple skin `"View album"` `albumNorm` navigation.
   - Added adaptive `NavigationRail` (`>= 840dp`) and reactive `UpdatePopup` download UI (`AppNav`), reactive mode-aware `HomeScreen` shelves with live hour-tick greeting clock, lazy `LibraryScreen` tabs with reactive album covers and host-scoped Snackbars, `rememberSaveable` UI/dialog state, bottom FAB clearance in `PlaylistScreens` with background cover deletion, and `48dp` touch targets and `Role.Switch` `toggleable` semantics across download badges, Smart Mixes, Liked Songs, and Settings.
   - Fixed home screen widget layout (`WidgetActionReceiver`, `PlayerWidget`, `LargePlayerWidget`), placeholder/badge contrast, density-scaled rounded art, `goAsync()` timeout safety, and lifecycle cleanup.
-
-## 0.19.0-beta.1
-
-- **"Nocturne" theme**: warm brass accent on aged paper (light) and
-  charred walnut (dark), Fraunces serif display type, pill-shaped
-  controls. The first brass-on-black look in the built-in set.
 
 ## 0.18.0
 
