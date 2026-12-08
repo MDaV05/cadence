@@ -21,21 +21,32 @@
 
 ## In Motion
 
-<img align="left" src="media/demo.gif" alt="Cadence live demo: toggling Subsonic and Local sources, opening Now Playing, and following synced lyrics" width="225" />
-
-### One library across every place your music lives
-
-Most players force a choice between local files and a single streaming backend. **Cadence** merges your phone's storage, self-hosted music servers, and messaging channels into one fast, offline-ready library.
-
-- **Switch sources on the fly** — Toggle **Local** and connected servers right under the library tabs, or pick *Local only*, *Server only*, or *Local + server* in settings.
-- **Keep everything offline-ready** — Pin tracks, albums, or playlists for offline playback, backed by an LRU stream cache so streamed songs replay without network.
-- **Player built around the artwork** — Dynamic color extraction adapts Now Playing to each cover, paired with timestamped lyrics and six switchable UI skins.
-
-<kbd>Android 8.0+</kbd> <kbd>Jetpack Compose</kbd> <kbd>Media3</kbd> <kbd>Room</kbd> <kbd>FOSS / GPL-3.0</kbd>
-
-**[Interactive Theme Explorer](https://mdav05.github.io/cadence/)** · **[Install via Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/MDaV05/cadence)** · **[Download Latest APK](https://github.com/MDaV05/cadence/releases)**
-
-<br clear="left" />
+<table>
+  <tr>
+    <td width="245" valign="top" align="center">
+      <img src="media/demo.gif" alt="Cadence live demo: toggling Subsonic and Local sources, opening Now Playing, and following synced lyrics" width="220" />
+    </td>
+    <td valign="top">
+      <h3>One library across every place your music lives</h3>
+      <p>
+        Most players force a choice between local files and a single streaming backend. <strong>Cadence</strong> merges your phone's storage, self-hosted music servers, and messaging channels into one fast, offline-ready library.
+      </p>
+      <ul>
+        <li><strong>Switch sources on the fly</strong> — Toggle <strong>Local</strong> and connected servers right under the library tabs, or pick <em>Local only</em>, <em>Server only</em>, or <em>Local + server</em> in settings.</li>
+        <li><strong>Keep everything offline-ready</strong> — Pin tracks, albums, or playlists for offline playback, backed by an LRU stream cache so streamed songs replay without network.</li>
+        <li><strong>Player built around the artwork</strong> — Dynamic color extraction adapts Now Playing to each cover, paired with timestamped lyrics and six switchable UI skins.</li>
+      </ul>
+      <p>
+        <kbd>Android 8.0+</kbd> <kbd>Jetpack Compose</kbd> <kbd>Media3</kbd> <kbd>Room</kbd> <kbd>FOSS / GPL-3.0</kbd>
+      </p>
+      <p>
+        <a href="https://mdav05.github.io/cadence/"><strong>Interactive Theme Explorer</strong></a> ·
+        <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/MDaV05/cadence"><strong>Install via Obtainium</strong></a> ·
+        <a href="https://github.com/MDaV05/cadence/releases"><strong>Download Latest APK</strong></a>
+      </p>
+    </td>
+  </tr>
+</table>
 
 ---
 
