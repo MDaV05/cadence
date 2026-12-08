@@ -183,11 +183,12 @@ fun AppNav(
     LaunchedEffect(externalAudioNonce) {
         val uri = externalAudioUri ?: return@LaunchedEffect
         val mime = externalAudioMimeType
-        onExternalAudioConsumed()
         val item = withContext(Dispatchers.IO) {
             buildExternalMediaItem(appContext, uri, mime)
         }
         container.player.playExternalItem(item)
+        // Only drop the request once it was actually handed to the player.
+        onExternalAudioConsumed()
         navController.navigate("nowplaying") {
             launchSingleTop = true
         }
@@ -471,6 +472,7 @@ private fun MiniPlayer(
                         mediaId,
                         Modifier.size(38.dp),
                         RoundedCornerShape(4.dp),
+                        fallbackArtworkData = queue.getOrNull(queueIdx)?.mediaMetadata?.artworkData,
                     )
                     Column(
                         Modifier
@@ -549,6 +551,7 @@ private fun MiniPlayer(
                             mediaId,
                             Modifier.size(42.dp),
                             RoundedCornerShape(8.dp),
+                            fallbackArtworkData = queue.getOrNull(queueIdx)?.mediaMetadata?.artworkData,
                         )
                         Column(
                             Modifier
@@ -633,6 +636,7 @@ private fun MiniPlayer(
                         Modifier
                             .padding(vertical = 8.dp)
                             .size(40.dp),
+                        fallbackArtworkData = queue.getOrNull(queueIdx)?.mediaMetadata?.artworkData,
                     )
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
                         Text(

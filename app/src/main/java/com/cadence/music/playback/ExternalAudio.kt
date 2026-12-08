@@ -13,6 +13,13 @@ import com.cadence.music.data.downloads.mimeForExtension
 private val SUPPORTED_EXTERNAL_SCHEMES = setOf("content", "file")
 private const val FALLBACK_EXTERNAL_TITLE = "Audio Track"
 
+/**
+ * The [MediaItem] is parcelled over the MediaController binder, whose
+ * transaction buffer is ~1 MB. Oversized embedded covers would raise
+ * TransactionTooLargeException, so they are dropped rather than sent.
+ */
+private const val MAX_ARTWORK_BYTES = 256 * 1024
+
 internal fun isSupportedExternalScheme(scheme: String?): Boolean =
     scheme?.lowercase() in SUPPORTED_EXTERNAL_SCHEMES
 
@@ -132,7 +139,7 @@ internal fun buildExternalMediaItem(
         .setTitle(resolvedTitle)
     if (artist != null) metadataBuilder.setArtist(artist)
     if (album != null) metadataBuilder.setAlbumTitle(album)
-    if (artworkData != null && artworkData.isNotEmpty()) {
+    if (artworkData != null && artworkData.size in 1..MAX_ARTWORK_BYTES) {
         metadataBuilder.setArtworkData(artworkData, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
     }
 

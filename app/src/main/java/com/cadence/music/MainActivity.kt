@@ -81,7 +81,11 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra("open_about", false)) openAbout = true
         if (intent.getBooleanExtra("open_downloads", false)) openDownloads = true
-        handleExternalAudioIntent(intent)
+        // Relaunching from recents redelivers the original VIEW intent;
+        // mirror onCreate and don't restart external playback for it.
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleExternalAudioIntent(intent)
+        }
     }
 
     private fun handleExternalAudioIntent(intent: Intent?) {
