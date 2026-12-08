@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.1
+
+- **Now Playing UI & Skip Stability**:
+  - **Spotify layout**: centered the `"PLAYING FROM ALBUM"` header cleanly against the album cover with a balanced top-bar spacer, scaled cover art to the viewport width (`<= 350dp`), and balanced vertical spacing down to the bottom inset so there is no dead bottom void (`NowPlayingScreen`).
+  - **Skip & metadata stability**: retained the resolved track state and dynamic album-art accent across track transitions with smooth 250ms backdrop color animation, kept Like/Download slots anchored, fixed single-line title/lyric truncation with fixed-height album/artist/lyric slots across Standard/Iris and Turntable skins, and kept the play/pause button active during transient `STATE_BUFFERING` (`NowPlayingScreen`, `ExternalAudio`, `PlayerConnection`).
+- **"Open with" Audio Playback**:
+  - Registered `android.intent.action.VIEW` intent filters (`content` / `file` schemes, `audio/*` and `ogg`/`flac`/`itunes` MIME types) on `MainActivity` so Cadence appears in the system app chooser for audio files (`AndroidManifest.xml`).
+  - Added `ExternalAudio` URI/metadata extraction (`OpenableColumns.DISPLAY_NAME`, `MediaMetadataRetriever` title/artist/album/embedded art) queued via `StartupCommandBuffer` (`PlayerConnection.playExternalItem`) so cold and warm launches jump straight to `NowPlayingScreen` and render embedded cover art (`MainActivity`, `AppNav`, `NowPlayingScreen`).
+- **Docs & CI**:
+  - Replaced the floated `In Motion` demo GIF in `README.md` with a 2-column table so bullet markers no longer overlap the frame, and updated `.github/workflows/release.yml` to a valid `actions/checkout` SHA (`v4.3.1`).
+
 ## 0.19.0
 
 - **"Nocturne" theme**: warm brass accent on aged paper (light) and
