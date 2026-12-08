@@ -611,6 +611,10 @@ fun NowPlayingScreen(
                         .navigationBarsPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+        // Spotify balances the leftover height on both sides of the cover:
+        // one weight here and one before the title row keeps the art
+        // vertically centred instead of leaving a dead gap under it.
+        if (spotify) Spacer(Modifier.weight(1f, fill = true))
         // Cover is a fixed-size box in a full-width pager page: without a
         // centering wrapper it hugs the page's start edge.
         val coverForPage: (Int) -> String? = { page ->
@@ -686,7 +690,9 @@ fun NowPlayingScreen(
                         val updated = withContext(Dispatchers.IO) {
                             container.database.trackDao().byId(t.id)
                         }
-                        if (updated != null && currentMediaId == updated.serverId) {
+                        // Compare against the live id: a skip may have happened
+                        // while the star write and re-query were in flight.
+                        if (updated != null && player.state.value.mediaId == updated.serverId) {
                             currentTrack = updated
                         }
                     }
