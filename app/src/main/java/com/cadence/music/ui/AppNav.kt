@@ -41,10 +41,12 @@ import com.cadence.music.data.downloads.estimateQueueBytes
 import com.cadence.music.data.downloads.isUnmetered
 import com.cadence.music.data.prefs.Prefs
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Insights
@@ -102,6 +104,7 @@ import com.cadence.music.AppContainer
 import com.cadence.music.CadenceApp
 import com.cadence.music.UpdateDownloadState
 import com.cadence.music.data.update.UpdateStatus
+import com.cadence.music.playback.buildExternalMediaItem
 
 @Composable
 fun AppNav(
@@ -109,12 +112,17 @@ fun AppNav(
     onDeepLinkConsumed: () -> Unit = {},
     openDownloads: Boolean = false,
     onDownloadsLinkConsumed: () -> Unit = {},
+    externalAudioUri: Uri? = null,
+    externalAudioMimeType: String? = null,
+    externalAudioNonce: Long = 0L,
+    onExternalAudioConsumed: () -> Unit = {},
 ) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val current = backStack?.destination?.route
 
-    val container = (LocalContext.current.applicationContext as CadenceApp).container
+    val appContext = LocalContext.current.applicationContext
+    val container = (appContext as CadenceApp).container
 
     if (com.cadence.music.BuildConfig.ENABLE_UPDATER) {
         UpdatePopup(container)
@@ -166,6 +174,22 @@ fun AppNav(
                 restoreState = true
             }
             onDownloadsLinkConsumed()
+        }
+    }
+
+    // "Open with" external audio launch: resolve metadata on IO, enqueue into
+    // PlayerConnection (buffered until MediaController connects on cold start),
+    // and jump straight to Now Playing.
+    LaunchedEffect(externalAudioNonce) {
+        val uri = externalAudioUri ?: return@LaunchedEffect
+        val mime = externalAudioMimeType
+        onExternalAudioConsumed()
+        val item = withContext(Dispatchers.IO) {
+            buildExternalMediaItem(appContext, uri, mime)
+        }
+        container.player.playExternalItem(item)
+        navController.navigate("nowplaying") {
+            launchSingleTop = true
         }
     }
 

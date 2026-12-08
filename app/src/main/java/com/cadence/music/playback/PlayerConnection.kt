@@ -113,6 +113,7 @@ internal sealed interface PendingPlaybackCommand {
     data class PlayNow(val tracks: List<Track>, val startIndex: Int) : PendingPlaybackCommand
     data class PlayNext(val track: Track) : PendingPlaybackCommand
     data class AddToQueue(val track: Track) : PendingPlaybackCommand
+    data class PlayExternalItem(val item: MediaItem) : PendingPlaybackCommand
 }
 
 internal class StartupCommandBuffer {
@@ -226,7 +227,7 @@ class PlayerConnection(
                 mediaId = current?.mediaId ?: "",
                 title = current?.mediaMetadata?.title?.toString() ?: "",
                 artist = current?.mediaMetadata?.artist?.toString() ?: "",
-                isPlaying = c.isPlaying,
+                isPlaying = effectiveIsPlaying(c.isPlaying, c.playWhenReady, c.playbackState),
                 shuffle = c.shuffleModeEnabled,
                 repeatMode = c.repeatMode,
             )
@@ -240,7 +241,9 @@ class PlayerConnection(
             }
             c.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    _state.value = _state.value.copy(isPlaying = isPlaying)
+                    _state.value = _state.value.copy(
+                        isPlaying = effectiveIsPlaying(isPlaying, c.playWhenReady, c.playbackState),
+                    )
                     listenTracker.onPlayingChanged(isPlaying, clockMs())
                     if (isPlaying) {
                         armListenJob(c, c.currentMediaItem)
@@ -270,6 +273,7 @@ class PlayerConnection(
                         mediaId = mediaItem?.mediaId ?: "",
                         title = title,
                         artist = artist,
+                        isPlaying = effectiveIsPlaying(c.isPlaying, c.playWhenReady, c.playbackState),
                     )
                     listenTracker.startTrack(mediaItem?.mediaId, c.isPlaying, clockMs())
                     armListenJob(c, mediaItem)
@@ -277,6 +281,9 @@ class PlayerConnection(
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    _state.value = _state.value.copy(
+                        isPlaying = effectiveIsPlaying(c.isPlaying, c.playWhenReady, playbackState),
+                    )
                     // Queue's very end: no transition event, just STATE_ENDED.
                     if (playbackState == Player.STATE_ENDED && _sleepAtTrackEnd.value) {
                         endOfTrackPause(c)
@@ -394,6 +401,11 @@ class PlayerConnection(
         dispatchOrQueue(PendingPlaybackCommand.AddToQueue(track))
     }
 
+    /** Replaces the queue with an external audio [MediaItem] opened via ACTION_VIEW. */
+    fun playExternalItem(item: MediaItem) {
+        dispatchOrQueue(PendingPlaybackCommand.PlayExternalItem(item))
+    }
+
     private fun dispatchOrQueue(command: PendingPlaybackCommand) {
         if (released || connectFailed) return
         val c = controller
@@ -432,6 +444,11 @@ class PlayerConnection(
                 val item = command.track.toMediaItem() ?: return
                 c.addMediaItem(item)
             }
+            is PendingPlaybackCommand.PlayExternalItem -> {
+                c.setMediaItems(listOf(command.item), 0, 0L)
+                c.prepare()
+                c.play()
+            }
         }
     }
 
@@ -443,7 +460,7 @@ class PlayerConnection(
 
     fun togglePlayPause() {
         val c = controller ?: return
-        if (c.isPlaying) {
+        if (effectiveIsPlaying(c.isPlaying, c.playWhenReady, c.playbackState)) {
             c.pause()
         } else {
             if (c.playbackState == Player.STATE_ENDED) c.seekTo(0)
