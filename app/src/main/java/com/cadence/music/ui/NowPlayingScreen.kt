@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -23,13 +24,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -123,6 +127,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -206,34 +211,51 @@ fun NowPlayingScreen(
     }
 
     // Ambient tint from the current album art — background gradient only.
+    // Retain the prior accent while the next track's art loads so skips
+    // cross-fade cleanly instead of flashing back to the skin default.
     val context = LocalContext.current
+    val currentMediaItem = player.controller?.currentMediaItem
+    val currentArtworkData = currentMediaItem
+        ?.takeIf { it.mediaId.isEmpty() || it.mediaId == currentMediaId }
+        ?.mediaMetadata?.artworkData
+        ?: queueSnapshot.getOrNull(queueIdx)?.mediaMetadata?.artworkData
     var accent by remember { mutableStateOf<Color?>(null) }
-    LaunchedEffect(currentMediaId) {
-        accent = null
-        val mid = currentMediaId ?: return@LaunchedEffect
+    LaunchedEffect(currentMediaId, currentArtworkData?.size) {
+        val mid = currentMediaId
+        if (mid == null) {
+            accent = nextAccentOnTrackChange(accent, hasArtSource = false, resolvedAccent = null)
+            return@LaunchedEffect
+        }
         val url: String? = withContext(Dispatchers.IO) {
             runCatching {
                 container.database.trackDao().byServerId(mid)?.let { container.artResolver.urlFor(it) }
             }.getOrNull()
-        } ?: return@LaunchedEffect
+        }
+        val artModel: Any? = url ?: currentArtworkData
+        if (artModel == null) {
+            accent = nextAccentOnTrackChange(accent, hasArtSource = false, resolvedAccent = null)
+            return@LaunchedEffect
+        }
         val result: coil.request.ImageResult? = runCatching {
             context.imageLoader.execute(
                 coil.request.ImageRequest.Builder(context)
-                    .data(url)
+                    .data(artModel)
                     .allowHardware(false)
                     .size(128, 128)
                     .build()
             )
         }.getOrNull()
-        val drawable = (result as? coil.request.SuccessResult)?.drawable ?: return@LaunchedEffect
-        val bitmap = runCatching { drawable.toBitmap() }.getOrNull() ?: return@LaunchedEffect
-        val color = withContext(Dispatchers.Default) {
-            runCatching {
-                val palette = Palette.from(bitmap).generate()
-                Color(palette.getVibrantColor(palette.getDominantColor(skin.accentDark)))
-            }.getOrNull()
+        val drawable = (result as? coil.request.SuccessResult)?.drawable
+        val bitmap = drawable?.let { runCatching { it.toBitmap() }.getOrNull() }
+        val color = bitmap?.let { bmp ->
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val palette = Palette.from(bmp).generate()
+                    Color(palette.getVibrantColor(palette.getDominantColor(skin.accentDark)))
+                }.getOrNull()
+            }
         }
-        if (color != null) accent = color
+        accent = nextAccentOnTrackChange(accent, hasArtSource = true, resolvedAccent = color)
     }
 
     val controller = player.controller
@@ -421,25 +443,35 @@ fun NowPlayingScreen(
         }
     }
 
-    // The DB row for the playing track, resolved by mediaId (serverId). Loaded
-    // up front so the title block can offer album/artist navigation while the
-    // transport row below reads the same state for star/download actions.
-    var currentTrack by remember(currentMediaId) {
+    // The DB row for the playing track, resolved by mediaId (serverId). Retain
+    // the previous row until the IO lookup finishes (clearing only when nothing
+    // is playing) so action buttons do not disappear and jump on skip.
+    var currentTrack by remember {
         mutableStateOf<com.cadence.music.data.db.TrackEntity?>(null)
     }
     LaunchedEffect(currentMediaId) {
         val mid = currentMediaId
-        currentTrack = mid?.let { mid2 ->
-            withContext(Dispatchers.IO) { container.database.trackDao().byServerId(mid2) }
+        if (mid == null) {
+            currentTrack = null
+            return@LaunchedEffect
+        }
+        currentTrack = withContext(Dispatchers.IO) {
+            container.database.trackDao().byServerId(mid)
         }
     }
+    val activeTrack = currentTrack?.takeIf { it.serverId == currentMediaId }
 
     // Live queue rows so the download badge reflects the real state of the
     // playing track (queued/running/failed/done) instead of a one-shot flag.
     val downloadRows by container.library.observeDownloads()
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val npPalette = remember(skin, accent) { nowPlayingBackdrop(skin, accent) }
+    val animatedAccent by animateColorAsState(
+        targetValue = accent ?: Color(skin.accentDark),
+        animationSpec = tween(durationMillis = 250),
+        label = "npBackdropAccent",
+    )
+    val npPalette = remember(skin, animatedAccent) { nowPlayingBackdrop(skin, animatedAccent) }
 
     MaterialTheme(colorScheme = npPalette.colorScheme) {
         val npPrimary = MaterialTheme.colorScheme.primary
@@ -474,13 +506,21 @@ fun NowPlayingScreen(
                             )
                         }
                         if (spotify) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            val topBarAlbum = activeTrack?.albumName?.takeIf { it.isNotBlank() }
+                                ?: currentMediaItem?.mediaMetadata?.albumTitle?.toString()?.takeIf { it.isNotBlank() }
+                                ?: currentTrack?.albumName?.takeIf { it.isNotBlank() }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
                                 Text(
-                                    "PLAYING FROM ${if (currentTrack?.albumName?.isNotBlank() == true) "ALBUM" else "LIBRARY"}",
+                                    spotifySourceHeader(topBarAlbum),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                currentTrack?.albumName?.takeIf { it.isNotBlank() }?.let {
+                                topBarAlbum?.let {
                                     Text(
                                         it,
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
@@ -522,24 +562,26 @@ fun NowPlayingScreen(
                                     DropdownMenuItem(
                                         text = { Text("View album") },
                                         leadingIcon = { Icon(Icons.Filled.Album, null) },
-                                        enabled = currentTrack?.albumNorm?.isNotBlank() == true,
+                                        enabled = activeTrack?.albumNorm?.isNotBlank() == true,
                                         onClick = {
                                             showMenu = false
-                                            currentTrack?.albumNorm?.takeIf { it.isNotBlank() }?.let(onAlbumClick)
+                                            activeTrack?.albumNorm?.takeIf { it.isNotBlank() }?.let(onAlbumClick)
                                         }
                                     )
                                     DropdownMenuItem(
                                         text = { Text("View artist") },
                                         leadingIcon = { Icon(Icons.Filled.Person, null) },
-                                        enabled = currentTrack?.artistName?.isNotBlank() == true,
+                                        enabled = activeTrack?.artistName?.isNotBlank() == true,
                                         onClick = {
                                             showMenu = false
-                                            currentTrack?.artistName?.let(onArtistClick)
+                                            activeTrack?.artistName?.let(onArtistClick)
                                         }
                                     )
                                 }
                             }
-                        } else if (!spotify) {
+                        } else if (spotify) {
+                            Spacer(Modifier.size(48.dp))
+                        } else {
                             IconButton(onClick = { showQueue = true }) {
                                 Icon(
                                     Icons.AutoMirrored.Filled.QueueMusic,
@@ -553,19 +595,32 @@ fun NowPlayingScreen(
                 }
             },
         ) { padding ->
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
                     .padding(padding)
-                    .padding(horizontal = 24.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .consumeWindowInsets(padding),
             ) {
+                val spotifyArtSize = spotifyCoverSize(maxWidth)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .heightIn(min = maxHeight)
+                        .padding(horizontal = 24.dp, vertical = 12.dp)
+                        .navigationBarsPadding(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
         // Cover is a fixed-size box in a full-width pager page: without a
         // centering wrapper it hugs the page's start edge.
         val coverForPage: (Int) -> String? = { page ->
             pages.getOrNull(page)?.let { idx -> queueSnapshot.getOrNull(idx)?.mediaId?.ifEmpty { null } }
                 ?: currentMediaId
+        }
+        val artworkDataForPage: (Int) -> ByteArray? = { page ->
+            val pageItem = pages.getOrNull(page)?.let { idx -> queueSnapshot.getOrNull(idx) }
+            pageItem?.mediaMetadata?.artworkData
+                ?: currentArtworkData?.takeIf { coverForPage(page) == currentMediaId }
         }
         if (horizontal) {
             HorizontalPager(
@@ -574,7 +629,14 @@ fun NowPlayingScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) { page ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    NpCover(container, coverForPage(page), skinLayout, state.isPlaying)
+                    NpCover(
+                        container = container,
+                        mediaId = coverForPage(page),
+                        layout = skinLayout,
+                        playing = state.isPlaying,
+                        spotifySize = spotifyArtSize,
+                        fallbackArtworkData = artworkDataForPage(page),
+                    )
                 }
             }
         } else {
@@ -590,37 +652,49 @@ fun NowPlayingScreen(
                         Velocity(0f, available.y)
                 }
             }
+            val verticalPagerHeight = if (spotify) maxOf(320.dp, spotifyArtSize) else 320.dp
             VerticalPager(
                 state = pagerState,
                 userScrollEnabled = pages.size > 1,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(320.dp)
+                    .height(verticalPagerHeight)
                     .then(if (pages.size > 1) Modifier.nestedScroll(blockParentVerticalScroll) else Modifier),
             ) { page ->
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    NpCover(container, coverForPage(page), skinLayout, state.isPlaying)
+                    NpCover(
+                        container = container,
+                        mediaId = coverForPage(page),
+                        layout = skinLayout,
+                        playing = state.isPlaying,
+                        spotifySize = spotifyArtSize,
+                        fallbackArtworkData = artworkDataForPage(page),
+                    )
                 }
             }
         }
             val track = currentTrack
-            val trackArtist = track?.artistName?.takeIf { it.isNotBlank() }
+            val trackArtist = activeTrack?.artistName?.takeIf { it.isNotBlank() }
             val scope = rememberCoroutineScope()
-            val starred = currentTrack?.starred == true
+            val starred = (activeTrack ?: currentTrack)?.starred == true
             val feedback = LocalDownloadFeedback.current
             val toggleStar: () -> Unit = {
-                val t = currentTrack
+                val t = activeTrack
                 if (t != null) {
                     scope.launch {
                         container.library.toggleStar(t)
-                        currentTrack = withContext(Dispatchers.IO) {
+                        val updated = withContext(Dispatchers.IO) {
                             container.database.trackDao().byId(t.id)
+                        }
+                        if (updated != null && currentMediaId == updated.serverId) {
+                            currentTrack = updated
                         }
                     }
                 }
             }
 
             if (spotify) {
+                Spacer(Modifier.weight(1f, fill = true))
                 // Spotify Title Row: Title & Artist on left, Heart on right
                 Row(
                     modifier = Modifier
@@ -637,25 +711,28 @@ fun NowPlayingScreen(
                         )
                         ClickableArtistLabel(
                             text = trackArtist ?: state.artist,
-                            enabled = trackArtist != null,
+                            enabled = activeTrack?.artistName?.isNotBlank() == true,
                             style = MaterialTheme.typography.bodyMedium,
-                            onClick = { trackArtist?.let(onArtistClick) },
+                            onClick = { activeTrack?.artistName?.takeIf { it.isNotBlank() }?.let(onArtistClick) },
                         )
                     }
-                    if (currentTrack != null) {
-                        IconButton(
-                            onClick = toggleStar,
-                            modifier = Modifier.semantics {
-                                stateDescription = if (starred) "Liked" else "Not liked"
+                    IconButton(
+                        onClick = toggleStar,
+                        enabled = activeTrack != null,
+                        modifier = Modifier.semantics {
+                            stateDescription = if (starred) "Liked" else "Not liked"
+                        },
+                    ) {
+                        Icon(
+                            if (starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            if (starred) "Unlike" else "Like",
+                            Modifier.size(24.dp),
+                            tint = when {
+                                activeTrack == null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                starred -> npPrimary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                        ) {
-                            Icon(
-                                if (starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                                if (starred) "Unlike" else "Like",
-                                Modifier.size(24.dp),
-                                tint = if (starred) npPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        )
                     }
                 }
 
@@ -745,6 +822,7 @@ fun NowPlayingScreen(
                     }
                 }
             } else if (apple) {
+                Spacer(Modifier.weight(1f, fill = true))
                 // Apple Music Title Row: Left-aligned bold title + artist, Star favorite on right
                 Row(
                     modifier = Modifier
@@ -764,25 +842,28 @@ fun NowPlayingScreen(
                         )
                         ClickableArtistLabel(
                             text = trackArtist ?: state.artist,
-                            enabled = trackArtist != null,
+                            enabled = activeTrack?.artistName?.isNotBlank() == true,
                             style = MaterialTheme.typography.bodyLarge,
-                            onClick = { trackArtist?.let(onArtistClick) },
+                            onClick = { activeTrack?.artistName?.takeIf { it.isNotBlank() }?.let(onArtistClick) },
                         )
                     }
-                    if (currentTrack != null) {
-                        IconButton(
-                            onClick = toggleStar,
-                            modifier = Modifier.semantics {
-                                stateDescription = if (starred) "Favorited" else "Not favorited"
+                    IconButton(
+                        onClick = toggleStar,
+                        enabled = activeTrack != null,
+                        modifier = Modifier.semantics {
+                            stateDescription = if (starred) "Favorited" else "Not favorited"
+                        },
+                    ) {
+                        Icon(
+                            if (starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                            if (starred) "Unfavorite" else "Favorite",
+                            Modifier.size(26.dp),
+                            tint = when {
+                                activeTrack == null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                starred -> npPrimary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                        ) {
-                            Icon(
-                                if (starred) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                                if (starred) "Unfavorite" else "Favorite",
-                                Modifier.size(26.dp),
-                                tint = if (starred) npPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        )
                     }
                 }
 
@@ -1006,20 +1087,34 @@ fun NowPlayingScreen(
                     state.title.ifEmpty { "Nothing playing" },
                     style = MaterialTheme.typography.headlineSmall,
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 24.dp),
                 )
-                track?.albumName?.takeIf { it.isNotBlank() }?.let { albumName ->
-                    Box(
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clickable(
-                                role = Role.Button,
-                                onClickLabel = "View album",
-                            ) { onAlbumClick(track.albumNorm) },
-                        contentAlignment = Alignment.Center,
-                    ) {
+                val displayAlbum = activeTrack?.albumName?.takeIf { it.isNotBlank() }
+                    ?: currentMediaItem?.mediaMetadata?.albumTitle?.toString()?.takeIf { it.isNotBlank() }
+                    ?: track?.albumName?.takeIf { it.isNotBlank() }
+                val canOpenAlbum = activeTrack?.albumNorm?.isNotBlank() == true
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .defaultMinSize(minWidth = 48.dp)
+                        .then(
+                            if (canOpenAlbum) {
+                                Modifier.clickable(
+                                    role = Role.Button,
+                                    onClickLabel = "View album",
+                                ) { activeTrack?.albumNorm?.let(onAlbumClick) }
+                            } else {
+                                Modifier
+                            }
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (displayAlbum != null) {
                         Text(
-                            albumName,
+                            displayAlbum,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1030,11 +1125,13 @@ fun NowPlayingScreen(
                 }
                 ClickableArtistLabel(
                     text = trackArtist ?: state.artist,
-                    enabled = trackArtist != null,
+                    enabled = activeTrack?.artistName?.isNotBlank() == true,
                     style = MaterialTheme.typography.bodyMedium,
                     centered = true,
-                    onClick = { trackArtist?.let(onArtistClick) },
+                    onClick = { activeTrack?.artistName?.takeIf { it.isNotBlank() }?.let(onArtistClick) },
                 )
+
+                Spacer(Modifier.weight(1f, fill = true))
 
                 SeekBar(
                     value = if (duration > 0) position.toFloat() / duration else 0f,
@@ -1054,67 +1151,69 @@ fun NowPlayingScreen(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (currentTrack != null) {
-                        IconButton(
-                            onClick = toggleStar,
-                            modifier = Modifier.semantics {
-                                stateDescription = if (starred) "Liked" else "Not liked"
+                    IconButton(
+                        onClick = toggleStar,
+                        enabled = activeTrack != null,
+                        modifier = Modifier.semantics {
+                            stateDescription = if (starred) "Liked" else "Not liked"
+                        },
+                    ) {
+                        Icon(
+                            if (starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            if (starred) "Unlike" else "Like",
+                            Modifier.size(22.dp),
+                            tint = when {
+                                activeTrack == null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                starred -> npPrimary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                        ) {
-                            Icon(
-                                if (starred) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                                if (starred) "Unlike" else "Like",
-                                Modifier.size(22.dp),
-                                tint = if (starred) npPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.size(20.dp))
-                        // Real download state for the playing track — same
-                        // badge and tap semantics as every track row.
+                        )
+                    }
+                    Spacer(Modifier.size(20.dp))
+                    // Real download state for the playing track — same
+                    // badge and tap semantics as every track row.
+                    val downloadTrack = track
+                    if (downloadTrack != null && downloadTrack.sourceId != "local") {
                         val downloadRow = downloadRows.firstOrNull {
-                            it.download.sourceId == currentTrack?.sourceId &&
-                                it.download.trackServerId == currentTrack?.serverId
+                            it.download.sourceId == downloadTrack.sourceId &&
+                                it.download.trackServerId == downloadTrack.serverId
                         }
-                        if (currentTrack != null && currentTrack?.sourceId != "local") {
-                            val dlStatus = downloadRow?.download?.status
-                            val downloaded = currentTrack?.path != null
-                            val dlInteractive = !downloaded ||
-                                dlStatus == DownloadStatus.RUNNING ||
-                                dlStatus == DownloadStatus.QUEUED ||
-                                dlStatus == DownloadStatus.FAILED
-                            DownloadStatusIcon(
-                                status = dlStatus,
-                                isDownloaded = downloaded,
-                                onDownload = if (!downloaded) {
-                                    {
-                                        currentTrack?.let {
-                                            enqueueWithFeedback(
-                                                listOf(it), scope, container.library, container.prefs,
-                                                context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
-                                onCancel = if (downloadRow != null) {
-                                    { scope.launch { container.library.cancelDownload(downloadRow.download, currentTrack) } }
-                                } else {
-                                    null
-                                },
-                                onRetry = if (downloadRow != null) {
-                                    { scope.launch { container.library.retryDownload(downloadRow.download, currentTrack) } }
-                                } else {
-                                    null
-                                },
-                                modifier = if (dlInteractive) {
-                                    Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            Spacer(Modifier.size(20.dp))
-                        }
+                        val dlStatus = downloadRow?.download?.status
+                        val downloaded = downloadTrack.path != null
+                        val dlInteractive = !downloaded ||
+                            dlStatus == DownloadStatus.RUNNING ||
+                            dlStatus == DownloadStatus.QUEUED ||
+                            dlStatus == DownloadStatus.FAILED
+                        DownloadStatusIcon(
+                            status = dlStatus,
+                            isDownloaded = downloaded,
+                            onDownload = if (!downloaded && activeTrack != null) {
+                                {
+                                    enqueueWithFeedback(
+                                        listOf(activeTrack), scope, container.library, container.prefs,
+                                        context, feedback.snackbar, feedback.navigateToQueue, priority = 1,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onCancel = if (downloadRow != null && activeTrack != null) {
+                                { scope.launch { container.library.cancelDownload(downloadRow.download, activeTrack) } }
+                            } else {
+                                null
+                            },
+                            onRetry = if (downloadRow != null && activeTrack != null) {
+                                { scope.launch { container.library.retryDownload(downloadRow.download, activeTrack) } }
+                            } else {
+                                null
+                            },
+                            modifier = if (dlInteractive) {
+                                Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        Spacer(Modifier.size(20.dp))
                     }
                     ShuffleButton(
                         active = state.shuffle,
@@ -1199,8 +1298,11 @@ fun NowPlayingScreen(
                 }
 
                 Row(
-                    Modifier.fillMaxWidth(),
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
                     horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (lyrics.isNotEmpty() || unsynced != null) {
                         TextButton(
@@ -1221,64 +1323,77 @@ fun NowPlayingScreen(
                 }
             }
 
-            // Current lyric line preview under transport
+            // Current lyric line preview under transport — fixed minimum slot
+            // height with single-line ellipsis so lyrics never shift transport.
             val unsyncedText = unsynced
             if (!spotify && !apple) {
-                if (!showQueue && lyrics.isNotEmpty() && currentLine >= 0) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            lyrics[currentLine].text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = npPrimary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        TextButton(
-                            onClick = { showFullLyrics = true },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!showQueue && lyrics.isNotEmpty() && currentLine >= 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Full screen", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                lyrics[currentLine].text,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = npPrimary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TextButton(
+                                onClick = { showFullLyrics = true },
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text("Full screen", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
-                    }
-                } else if (!showQueue && unsyncedText != null) {
-                    // Unsynced static block: no per-line timing, plain styling.
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    } else if (!showQueue && unsyncedText != null) {
+                        // Unsynced static block: no per-line timing, plain styling.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                unsyncedText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TextButton(
+                                onClick = { showFullLyrics = true },
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text("Full screen", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    } else if (!showQueue && lyrics.isNotEmpty()) {
                         Text(
-                            unsyncedText,
-                            style = MaterialTheme.typography.bodyMedium,
+                            "Lyrics available",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        TextButton(
-                            onClick = { showFullLyrics = true },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                        ) {
-                            Text("Full screen", style = MaterialTheme.typography.labelMedium)
-                        }
                     }
-                } else if (!showQueue && lyrics.isNotEmpty()) {
-                    Text(
-                        "Lyrics available",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                }
+            }
                 }
             }
         }
     }
 }
-    }
 
     if (showQueue) {
         ModalBottomSheet(
@@ -1387,6 +1502,7 @@ fun NowPlayingScreen(
                             container,
                             item.mediaId.ifEmpty { null },
                             Modifier.size(44.dp).clip(MaterialTheme.shapes.extraSmall),
+                            fallbackArtworkData = item.mediaMetadata.artworkData,
                         )
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(
@@ -1645,6 +1761,22 @@ private fun SleepButton(
     }
 }
 
+internal fun spotifySourceHeader(albumName: String?): String =
+    if (!albumName.isNullOrBlank()) "PLAYING FROM ALBUM" else "PLAYING FROM LIBRARY"
+
+internal fun spotifyCoverSize(maxWidth: Dp): Dp =
+    minOf(350.dp, (maxWidth - 48.dp).coerceAtLeast(0.dp))
+
+internal fun nextAccentOnTrackChange(
+    previousAccent: Color?,
+    hasArtSource: Boolean,
+    resolvedAccent: Color?,
+): Color? = when {
+    !hasArtSource -> null
+    resolvedAccent != null -> resolvedAccent
+    else -> previousAccent
+}
+
 /**
  * Album cover for a queue/media id; placeholder box while unresolved or
  * missing. extraSmall is the "content thumbnail" radius — skins keep real
@@ -1656,14 +1788,18 @@ internal fun TrackArt(
     mediaId: String?,
     modifier: Modifier = Modifier,
     shape: Shape = MaterialTheme.shapes.extraSmall,
+    fallbackArtworkData: ByteArray? = null,
 ) {
-    var model by remember(mediaId) { mutableStateOf<Any?>(null) }
-    LaunchedEffect(mediaId) {
-        model = null
-        if (mediaId == null) return@LaunchedEffect
-        model = withContext(Dispatchers.IO) {
+    var model by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(mediaId, fallbackArtworkData?.size) {
+        if (mediaId == null) {
+            model = null
+            return@LaunchedEffect
+        }
+        val url = withContext(Dispatchers.IO) {
             container.database.trackDao().byServerId(mediaId)?.let { container.artResolver.urlFor(it) }
         }
+        model = url ?: fallbackArtworkData
     }
     Box(
         modifier
@@ -1689,14 +1825,22 @@ private fun NpCover(
     mediaId: String?,
     layout: com.cadence.music.ui.theme.SkinLayout,
     playing: Boolean,
+    spotifySize: Dp = 310.dp,
+    fallbackArtworkData: ByteArray? = null,
 ) {
     when (layout) {
-        com.cadence.music.ui.theme.SkinLayout.TURNTABLE -> VinylDisc(container, mediaId, playing)
+        com.cadence.music.ui.theme.SkinLayout.TURNTABLE -> VinylDisc(
+            container = container,
+            mediaId = mediaId,
+            playing = playing,
+            fallbackArtworkData = fallbackArtworkData,
+        )
         com.cadence.music.ui.theme.SkinLayout.SPOTIFY -> TrackArt(
-            container,
-            mediaId,
-            Modifier.size(310.dp),
-            RoundedCornerShape(8.dp),
+            container = container,
+            mediaId = mediaId,
+            modifier = Modifier.size(spotifySize),
+            shape = RoundedCornerShape(8.dp),
+            fallbackArtworkData = fallbackArtworkData,
         )
         com.cadence.music.ui.theme.SkinLayout.APPLE -> {
             val targetScale = if (playing) 1.0f else 0.84f
@@ -1729,19 +1873,21 @@ private fun NpCover(
                         },
                 ) {
                     TrackArt(
-                        container,
-                        mediaId,
-                        Modifier.fillMaxSize(),
-                        RoundedCornerShape(14.dp),
+                        container = container,
+                        mediaId = mediaId,
+                        modifier = Modifier.fillMaxSize(),
+                        shape = RoundedCornerShape(14.dp),
+                        fallbackArtworkData = fallbackArtworkData,
                     )
                 }
             }
         }
         com.cadence.music.ui.theme.SkinLayout.STANDARD -> TrackArt(
-            container,
-            mediaId,
-            Modifier.size(280.dp),
-            MaterialTheme.shapes.large,
+            container = container,
+            mediaId = mediaId,
+            modifier = Modifier.size(280.dp),
+            shape = MaterialTheme.shapes.large,
+            fallbackArtworkData = fallbackArtworkData,
         )
     }
 }
@@ -1760,6 +1906,7 @@ private fun VinylDisc(
     mediaId: String?,
     playing: Boolean,
     modifier: Modifier = Modifier,
+    fallbackArtworkData: ByteArray? = null,
 ) {
     var spin by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(playing) {
@@ -1780,7 +1927,13 @@ private fun VinylDisc(
                 .graphicsLayer { rotationZ = spin },
             contentAlignment = Alignment.Center,
         ) {
-            TrackArt(container, mediaId, Modifier.matchParentSize(), CircleShape)
+            TrackArt(
+                container = container,
+                mediaId = mediaId,
+                modifier = Modifier.matchParentSize(),
+                shape = CircleShape,
+                fallbackArtworkData = fallbackArtworkData,
+            )
             Canvas(Modifier.matchParentSize()) {
                 val r = size.minDimension / 2f
                 for (g in floatArrayOf(0.975f, 0.94f, 0.90f, 0.86f, 0.81f, 0.76f, 0.70f, 0.64f)) {
